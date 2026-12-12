@@ -6,6 +6,7 @@ name: Build OP5 Kernel with zram writeback port (GCC 11)
 #   /sys/block/zramX/writeback_limit
 #   /sys/block/zramX/writeback_limit_enable
 #   /sys/block/zramX/bd_stat
+# 并把开机时预创建的 loop 设备数量设为 128（CONFIG_BLK_DEV_LOOP_MIN_COUNT=128）。
 # 其余步骤与 main.yml 保持一致（GCC 11、swappiness 200、APatch/KPM 配置、AnyKernel3）。
 
 on:
@@ -669,7 +670,7 @@ jobs:
           print("swappiness = 200 修改成功。")
           PY
 
-      - name: Configure kernel (APatch / KPM + ZRAM writeback)
+      - name: Configure kernel (APatch / KPM + ZRAM writeback + 128 loop devices)
         run: |
           make O=out ARCH=$ARCH \
                CROSS_COMPILE=aarch64-linux-gnu- \
@@ -682,9 +683,12 @@ jobs:
           # zram 回写
           ./scripts/config --file out/.config \
             -e ZRAM -e ZRAM_WRITEBACK -e ZSMALLOC -e BLK_DEV_LOOP
+          # loop 设备数量：开机时预先创建 128 个 /dev/loopN
+          ./scripts/config --file out/.config \
+            --set-val BLK_DEV_LOOP_MIN_COUNT 128
           make O=out ARCH=$ARCH olddefconfig
           echo "---- 关键配置校验 ----"
-          for c in KALLSYMS_ALL KPROBES ZRAM ZRAM_WRITEBACK; do
+          for c in KALLSYMS_ALL KPROBES ZRAM ZRAM_WRITEBACK BLK_DEV_LOOP; do
             if grep -q "^CONFIG_${c}=y" out/.config; then
               echo "OK   CONFIG_${c}=y"
             else
@@ -692,6 +696,13 @@ jobs:
               exit 1
             fi
           done
+          if grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=128$" out/.config; then
+            echo "OK   CONFIG_BLK_DEV_LOOP_MIN_COUNT=128"
+          else
+            echo "::error::CONFIG_BLK_DEV_LOOP_MIN_COUNT=128 未生效，当前值:"
+            grep -E "^CONFIG_BLK_DEV_LOOP" out/.config || true
+            exit 1
+          fi
 
       - name: Build kernel (GCC 11)
         run: |
