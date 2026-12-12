@@ -560,6 +560,21 @@ jobs:
               "};",
           )
 
+          # 5b. Overwriting a slot clears ZRAM_IDLE inside the same critical section.
+          # zram_bvec_rw() only clears the flag after the I/O has finished. In that gap
+          # writeback_store() would still see ZRAM_IDLE, free the freshly stored object
+          # and point the slot at the stale copy it just wrote to the backing device.
+          replace(
+              SRC,
+              "zram_free_page(zram, index);\n\n"
+              "\tif (comp_len == PAGE_SIZE) {\n"
+              "\t\tzram_set_flag(zram, index, ZRAM_HUGE);",
+              "zram_free_page(zram, index);\n"
+              "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n\n"
+              "\tif (comp_len == PAGE_SIZE) {\n"
+              "\t\tzram_set_flag(zram, index, ZRAM_HUGE);",
+          )
+
           # 6. bd_stat.
           before(
               SRC,
