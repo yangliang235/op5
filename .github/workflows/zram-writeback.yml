@@ -55,6 +55,9 @@ jobs:
             - /sys/block/zramX/writeback_limit           (writeback quota, in 4K units)
             - /sys/block/zramX/writeback_limit_enable    (quota switch)
             - /sys/block/zramX/bd_stat                  (backing device statistics)
+            - /sys/module/zram/parameters/direct_writeback
+              (off: incompressible pages stay in zram until an idle / huge writeback;
+               on: the original 4.4 behaviour, written to the backing device at once)
 
           Based on the upstream Linux zram patches "zram: support idle/huge
           writeback", "zram: introduce writeback_limit" and "zram: introduce bd_stat",
@@ -650,8 +653,35 @@ jobs:
               "#endif",
           )
 
+          # 10. Stop writing incompressible pages to the backing device while they are
+          # swapped out. Each such write goes through the loop device to flash in the
+          # middle of memory reclaim, which stalls the system as soon as several apps
+          # are open, and it was never covered by the writeback limit. Incompressible
+          # pages now stay in zram (as in current upstream kernels) and move to the
+          # backing device only through an idle / huge writeback. The old behaviour can
+          # be switched back at runtime through
+          # /sys/module/zram/parameters/direct_writeback.
+          before(
+              SRC,
+              "struct zram_work {\n"
+              "struct work_struct work;\n"
+              "struct zram *zram;",
+              r'''
+              static bool direct_writeback;
+              module_param(direct_writeback, bool, 0644);
+              MODULE_PARM_DESC(direct_writeback,
+                      "write incompressible pages to the backing device while they are swapped out (default off, use idle or huge writeback)");
+
+              ''',
+          )
+          replace(
+              SRC,
+              "if (zram_wb_enabled(zram) && allow_wb) {",
+              "if (direct_writeback && zram_wb_enabled(zram) && allow_wb) {",
+          )
+
           print("zram writeback port applied: idle, writeback, writeback_limit, "
-                "writeback_limit_enable, bd_stat")
+                "writeback_limit_enable, bd_stat, direct_writeback switch (off)")
           ZRAM_PORT_PYEOF
 
           ZRAM_SRC=drivers/block/zram/zram_drv.c
