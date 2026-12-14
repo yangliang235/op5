@@ -1,231 +1,745 @@
-name: Build Zstd 1.5.7 Module (GCC 11)
+name: Build OP5 Kernel with zram writeback port (GCC 11)
+
+# 在编译前给 4.4 内核的 zram 驱动移植新版回写接口：
+#   /sys/block/zramX/idle
+#   /sys/block/zramX/writeback                (idle / huge)
+#   /sys/block/zramX/writeback_limit
+#   /sys/block/zramX/writeback_limit_enable
+#   /sys/block/zramX/bd_stat
+# 并把开机时预创建的 loop 设备数量设为 128（CONFIG_BLK_DEV_LOOP_MIN_COUNT=128）。
+#
+# 同时补上 CONFIG_ZRAM_TRACK_ENTRY_ACTIME（独立于 DEBUG_FS 的 per-entry 访问
+# 时间跟踪），用于支持按秒数标记冷页（echo <秒数> > idle）。
+#
+# 可选（默认开启）：把内核自带的旧版 zstd（1.3.x）整体替换为上游
+#   https://github.com/meta/zstd 的 dev 分支，默认固定在下面 ZSTD_REF 对应的提交。
+# 其余步骤与 main.yml 保持一致（GCC 11、swappiness 200、APatch/KPM 配置、AnyKernel3）。
 
 on:
   workflow_dispatch:
+    inputs:
+      zstd_dev:
+        description: "Replace the in-tree zstd library with upstream zstd (meta/zstd dev)"
+        type: boolean
+        default: true
+      zstd_ref:
+        description: "zstd revision: full commit SHA, or dev for the latest"
+        type: string
+        default: "2a704a1c0f13a427081651d3e0e1380adbab3999"
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  DEFCONFIG: blu_spark_defconfig
+  # 启用新版 zstd 时变为 -zstd-dev，用于刷机包名称
+  KERNEL_TAG: ""
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
 
     steps:
-    - name: Checkout Kernel Source
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 1
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
 
-    - name: Install Dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          bc bison flex libssl-dev build-essential \
-          gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-          gcc-11-aarch64-linux-gnu g++-11-aarch64-linux-gnu \
-          binutils-aarch64-linux-gnu \
-          libelf-dev device-tree-compiler
+      - name: Install host dependencies and GCC 11
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex \
+            git gnupg gperf imagemagick \
+            lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev \
+            liblz4-tool libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip \
+            zlib1g-dev python3 cpio device-tree-compiler \
+            gcc-11-aarch64-linux-gnu gcc-11-arm-linux-gnueabi
+          sudo update-alternatives --install /usr/bin/aarch64-linux-gnu-gcc aarch64-linux-gnu-gcc /usr/bin/aarch64-linux-gnu-gcc-11 100
+          sudo update-alternatives --install /usr/bin/arm-linux-gnueabi-gcc arm-linux-gnueabi-gcc /usr/bin/arm-linux-gnueabi-gcc-11 100
 
-    - name: Clean Source Tree
-      run: |
-        rm -rf out
-        rm -f .config
-        make mrproper || true
+      - name: Port zram idle/huge writeback (with CONFIG_ZRAM_TRACK_ENTRY_ACTIME)
+        run: |
+          python3 - "$GITHUB_WORKSPACE" <<'ZRAM_PORT_PYEOF'
+          #!/usr/bin/env python3
+          """
+          Port the newer zram writeback interface + entry access time tracking to the
+          Linux 4.4 zram driver. Adds:
+            - CONFIG_ZRAM_TRACK_ENTRY_ACTIME             (new config, independent of DEBUG_FS)
+            - /sys/block/zramX/idle                      (accepts 'all' or an age in seconds)
+            - /sys/block/zramX/writeback                 (idle / huge writeback trigger)
+            - /sys/block/zramX/writeback_limit           (writeback quota, in 4K units)
+            - /sys/block/zramX/writeback_limit_enable    (quota switch)
+            - /sys/block/zramX/bd_stat                   (backing device statistics)
+            - /sys/module/zram/parameters/direct_writeback
+              (off: incompressible pages stay in zram until an idle / huge writeback;
+               on: the original 4.4 behaviour, written to the backing device at once)
+          Based on upstream Linux zram patches 'zram: support idle/huge writeback',
+          'zram: introduce writeback_limit', 'zram: introduce bd_stat' and
+          'zram: introduce CONFIG_ZRAM_TRACK_ENTRY_ACTIME', adapted to the 4.4 block
+          layer API (bi_bdev / bi_rw / submit_bio_wait).
+          Every edit is anchored to existing source text. If an anchor is not found
+          exactly once the script exits with an error so the build stops.
+          """
+          import os
+          import re
+          import sys
+          import textwrap
 
-    - name: Fetch Zstd 1.5.7 Kernel Port
-      run: |
-        git clone --branch v1.5.7-kernel --single-branch https://github.com/facebook/zstd.git zstd-src
-        mv lib/zstd lib/zstd.bak || true
-        mkdir -p lib/zstd
-        cp -r zstd-src/lib/* lib/zstd/
-        
-        # 生成干净的模块入口
-        cat > lib/zstd/zstd_compress_module.c << 'EOF'
-        #include <linux/kernel.h>
-        #include <linux/module.h>
-        int zstd_compress_init(void) { return 0; }
-        void zstd_compress_exit(void) { }
-        module_init(zstd_compress_init);
-        module_exit(zstd_compress_exit);
-        MODULE_LICENSE("GPL");
-        EOF
+          ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
+          SRC = os.path.join(ROOT, "drivers", "block", "zram", "zram_drv.c")
+          HDR = os.path.join(ROOT, "drivers", "block", "zram", "zram_drv.h")
+          KCONFIG = os.path.join(ROOT, "drivers", "block", "zram", "Kconfig")
 
-        cat > lib/zstd/zstd_decompress_module.c << 'EOF'
-        #include <linux/kernel.h>
-        #include <linux/module.h>
-        int zstd_decompress_init(void) { return 0; }
-        void zstd_decompress_exit(void) { }
-        module_init(zstd_decompress_init);
-        module_exit(zstd_decompress_exit);
-        MODULE_LICENSE("GPL");
-        EOF
-        
-        cp zstd-src/lib/zstd.h include/linux/
-        cp zstd-src/lib/zstd_errors.h include/linux/
+          def t(code):
+              """Dedent a snippet and convert each leading 4 spaces into one tab."""
+              lines = textwrap.dedent(code).split("\n")
+              out = []
+              for line in lines:
+                  stripped = line.lstrip(" ")
+                  depth = (len(line) - len(stripped)) // 4
+                  out.append("\t" * depth + stripped)
+              return "\n".join(out)
 
-    - name: Patch for Linux 4.4 & GCC 11 Compatibility
-      run: |
-        # 1. 精确删除行首的标准库包含
-        find lib/zstd -type f \( -name "*.c" -o -name "*.h" \) -exec sed -i -E \
-          '/^[[:space:]]*#[[:space:]]*include[[:space:]]*<(limits|stddef|stdint|string|stdlib|stdio|assert)\.h>/d' {} +
+          def rx(anchor):
+              """Regex for `anchor` that ignores how the source file is indented."""
+              lines = [re.escape(line.strip()) for line in anchor.strip("\n").split("\n")]
+              return re.compile(r"\s*".join(lines))
 
-        # 2. 核心修复：将 Zstd 源码里的局部变量 current 改名，避免与内核宏冲突
-        find lib/zstd -type f -name "*.c" -exec sed -i 's/\bcurrent\b/zstd_current/g' {} +
+          def load(path):
+              with open(path, encoding="utf-8") as handle:
+                  return handle.read()
 
-        # 3. 构建完美兼容头文件（移除 #undef current）
-        cat > lib/zstd/common/zstd_deps.h << 'EOF'
-        #ifndef ZSTD_DEPS_COMMON
-        #define ZSTD_DEPS_COMMON
+          def save(path, content):
+              with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                  handle.write(content)
 
-        #include <linux/types.h>
-        #include <linux/stddef.h>
-        #include <linux/string.h>
-        #include <linux/errno.h>
-        #include <linux/vmalloc.h>
-        #include <linux/slab.h>
-        #include <linux/kernel.h>
-        #include <linux/bug.h>
-        #include <linux/math64.h>
+          def locate(path, content, anchor):
+              hits = list(rx(anchor).finditer(content))
+              if len(hits) != 1:
+                  sys.exit(
+                      "ERROR: zram writeback port: expected 1 match in %s for:\n    %s\n"
+                      "       found %d matches. The zram driver differs from the expected source."
+                      % (path, anchor.strip().split("\n")[0], len(hits))
+                  )
+              return hits[0]
 
-        /* 强行擦除内核的复杂宏定义，换成预处理能懂的纯数字 */
-        #undef USHRT_MAX
-        #define USHRT_MAX 65535
-        #undef UINT_MAX
-        #define UINT_MAX 0xFFFFFFFFU
-        #undef INT_MAX
-        #define INT_MAX 0x7FFFFFFF
-        #undef ULONG_MAX
-        #define ULONG_MAX 0xFFFFFFFFFFFFFFFFUL
-        #undef LONG_MAX
-        #define LONG_MAX 0x7FFFFFFFFFFFFFFFL
-        #undef SIZE_MAX
-        #define SIZE_MAX 0xFFFFFFFFFFFFFFFFUL
-        #ifndef CHAR_BIT
-        #define CHAR_BIT 8
-        #endif
+          def before(path, anchor, code):
+              content = load(path)
+              match = locate(path, content, anchor)
+              save(path, content[: match.start()] + t(code).lstrip("\n") + content[match.start():])
 
-        /* 补全标准类型别名 */
-        #ifndef uint8_t
-        typedef u8 uint8_t;
-        #endif
-        #ifndef uint16_t
-        typedef u16 uint16_t;
-        #endif
-        #ifndef uint32_t
-        typedef u32 uint32_t;
-        #endif
-        #ifndef uint64_t
-        typedef u64 uint64_t;
-        #endif
-        #ifndef int8_t
-        typedef s8 int8_t;
-        #endif
-        #ifndef int16_t
-        typedef s16 int16_t;
-        #endif
-        #ifndef int32_t
-        typedef s32 int32_t;
-        #endif
-        #ifndef int64_t
-        typedef s64 int64_t;
-        #endif
+          def after(path, anchor, code):
+              content = load(path)
+              match = locate(path, content, anchor)
+              save(path, content[: match.end()] + t(code).lstrip("\n") + content[match.end():])
 
-        #ifndef fallthrough
-        #define fallthrough __attribute__((__fallthrough__))
-        #endif
+          def indent_of(content, pos):
+              start = content.rfind("\n", 0, pos) + 1
+              return content[start:pos]
 
-        #ifndef assert
-        #define assert(x) ((void)0)
-        #endif
+          def emit(statement, base):
+              out = []
+              for line in statement.split("\n"):
+                  pad = "" if line.lstrip().startswith("#") else base
+                  out.append(pad + line)
+              return "\n".join(out)
 
-        #endif /* ZSTD_DEPS_COMMON */
+          def stmt_after(path, anchor, statement):
+              content = load(path)
+              match = locate(path, content, anchor)
+              base = indent_of(content, match.start())
+              text = "\n" + emit(statement, base)
+              save(path, content[: match.end()] + text + content[match.end():])
 
-        #ifndef ZSTD_DEPS_NEED_MALLOC
-        #ifndef ZSTD_malloc
-        #define ZSTD_malloc(x)         vmalloc(x)
-        #define ZSTD_calloc(x,y)       vzalloc((x) * (y))
-        #define ZSTD_free(x)           vfree(x)
-        #endif
-        #endif
+          def stmt_before(path, anchor, statement):
+              content = load(path)
+              match = locate(path, content, anchor)
+              base = indent_of(content, match.start())
+              line_start = content.rfind("\n", 0, match.start()) + 1
+              text = emit(statement, base) + "\n" + base
+              save(path, content[:line_start] + text + content[match.start():])
 
-        #define ZSTD_memcpy(d,s,n)     memcpy((d),(s),(n))
-        #define ZSTD_memmove(d,s,n)    memmove((d),(s),(n))
-        #define ZSTD_memset(d,s,n)     memset((d),(s),(n))
-        #define ZSTD_memcmp(s1,s2,n)   memcmp((s1),(s2),(n))
-        #define ZSTD_div64(dividend, divisor) div64_u64(dividend, divisor)
-        EOF
+          def replace(path, old, new):
+              content = load(path)
+              match = locate(path, content, old)
+              save(path, content[: match.start()] + new + content[match.end():])
 
-        # 移除公共代码的 EXPORT_SYMBOL，避免重复定义
-        sed -i '/EXPORT_SYMBOL_GPL(ZSTD_customCalloc);/d' lib/zstd/common/zstd_common.c
-        sed -i '/EXPORT_SYMBOL_GPL(ZSTD_customFree);/d' lib/zstd/common/zstd_common.c
+          # --------------------------------------------------------------------------
+          # 0. CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+          # --------------------------------------------------------------------------
+          # 0a. 新增 Kconfig 选项
+          before(
+              KCONFIG,
+              "config ZRAM_MEMORY_TRACKING",
+              r'''
+              config ZRAM_TRACK_ENTRY_ACTIME
+              	bool "Track access time of zram entries"
+              	depends on ZRAM
+              	default y
+              	help
+              	  Track the last access time of every stored zram entry. This
+              	  is used to mark pages as idle based on how long they have not
+              	  been accessed. Independent of CONFIG_ZRAM_MEMORY_TRACKING and
+              	  does not require DEBUG_FS.
+              ''',
+          )
 
-    - name: Patch Makefile
-      run: |
-        rm -f lib/zstd/Makefile
-        cat > lib/zstd/Makefile << 'EOF'
-        ccflags-y += -I$(srctree)/lib/zstd -I$(srctree)/lib/zstd/common -I$(srctree)/lib/zstd/compress -I$(srctree)/lib/zstd/decompress -fcommon
-        ccflags-y += -include $(srctree)/lib/zstd/common/zstd_deps.h
+          # 0b. 全局把 CONFIG_ZRAM_MEMORY_TRACKING 换成“或 CONFIG_ZRAM_TRACK_ENTRY_ACTIME”
+          #     这样 ac_time 字段、时间记录、debugfs 相关代码在两个配置任一开启时都生效。
+          def global_rewrite_ac_time(path):
+              content = load(path)
+              content = content.replace(
+                  "#ifdef CONFIG_ZRAM_MEMORY_TRACKING",
+                  "#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)",
+              )
+              content = content.replace(
+                  "#ifndef CONFIG_ZRAM_MEMORY_TRACKING",
+                  "#if !defined(CONFIG_ZRAM_MEMORY_TRACKING) && !defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)",
+              )
+              save(path, content)
 
-        obj-m += zstd_compress.o
-        zstd_compress-y := zstd_compress_module.o \
-                           common/zstd_common.o \
-                           common/entropy_common.o \
-                           common/error_private.o \
-                           common/fse_decompress.o \
-                           common/debug.o \
-                           compress/fse_compress.o \
-                           compress/hist.o \
-                           compress/huf_compress.o \
-                           compress/zstd_compress.o \
-                           compress/zstd_double_fast.o \
-                           compress/zstd_fast.o \
-                           compress/zstd_lazy.o \
-                           compress/zstd_ldm.o \
-                           compress/zstd_opt.o
+          global_rewrite_ac_time(SRC)
+          global_rewrite_ac_time(HDR)
 
-        obj-m += zstd_decompress.o
-        zstd_decompress-y := zstd_decompress_module.o \
-                             common/zstd_common.o \
-                             common/entropy_common.o \
-                             common/error_private.o \
-                             common/fse_decompress.o \
-                             common/debug.o \
-                             decompress/huf_decompress.o \
-                             decompress/zstd_ddict.o \
-                             decompress/zstd_decompress.o
-        EOF
+          # --------------------------------------------------------------------------
+          # zram_drv.h
+          # --------------------------------------------------------------------------
+          replace(
+              HDR,
+              "ZRAM_HUGE,\t/* Incompressible page */",
+              "ZRAM_HUGE,\t/* Incompressible page */\n"
+              "\tZRAM_UNDER_WB,\t/* page is under writeback */\n"
+              "\tZRAM_IDLE,\t/* not accessed page since last idle marking */",
+          )
+          replace(
+              HDR,
+              "atomic64_t writestall;\t\t/* no. of write slow paths */",
+              "atomic64_t writestall;\t\t/* no. of write slow paths */\n"
+              "#ifdef CONFIG_ZRAM_WRITEBACK\n"
+              "\tatomic64_t bd_count;\t\t/* no. of pages in backing device */\n"
+              "\tatomic64_t bd_reads;\t\t/* no. of reads from backing device */\n"
+              "\tatomic64_t bd_writes;\t\t/* no. of writes to backing device */\n"
+              "#endif",
+          )
+          replace(
+              HDR,
+              "#ifdef CONFIG_ZRAM_WRITEBACK\nstruct file *backing_dev;",
+              "#ifdef CONFIG_ZRAM_WRITEBACK\n"
+              "\tspinlock_t wb_limit_lock;\n"
+              "\tbool wb_limit_enable;\n"
+              "\tu64 bd_wb_limit;\n"
+              "\n"
+              "\tstruct file *backing_dev;",
+          )
 
-    - name: Configure Kernel
-      run: |
-        export ARCH=arm64
-        export CROSS_COMPILE=aarch64-linux-gnu-
-        export CC=aarch64-linux-gnu-gcc
-        export HOSTCC=gcc
+          # --------------------------------------------------------------------------
+          # zram_drv.c
+          # --------------------------------------------------------------------------
+          # 1. Forward declaration used by writeback_store.
+          before(
+              SRC,
+              "static void zram_slot_lock(struct zram *zram, u32 index)",
+              r'''
+              #ifdef CONFIG_ZRAM_WRITEBACK
+              static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
+                              u32 index, int offset, struct bio *bio);
+              #endif
+              ''',
+          )
 
-        make O=out blu_spark_defconfig
+          # 2. idle_store (supports 'all' and an age in seconds) and writeback_limit(_enable).
+          before(
+              SRC,
+              "#ifdef CONFIG_ZRAM_WRITEBACK\nstatic bool zram_wb_enabled(struct zram *zram)",
+              r'''
+              static ssize_t idle_store(struct device *dev,
+                      struct device_attribute *attr, const char *buf, size_t len)
+              {
+                  struct zram *zram = dev_to_zram(dev);
+                  unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+                  unsigned long index;
+                  char mode_buf[16];
+                  ssize_t sz;
+              #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+                  u64 age_sec = 0;
+                  ktime_t cutoff_time = 0;
+                  bool use_cutoff = false;
+              #endif
+                  sz = strscpy(mode_buf, buf, sizeof(mode_buf));
+                  if (sz <= 0)
+                      return -EINVAL;
+                  /* ignore trailing new line */
+                  if (mode_buf[sz - 1] == '\n')
+                      mode_buf[sz - 1] = 0x00;
+                  if (strcmp(mode_buf, "all")) {
+              #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+                      if (kstrtoull(mode_buf, 10, &age_sec))
+                          return -EINVAL;
+                      cutoff_time = ktime_sub(ktime_get_boottime(),
+                              ns_to_ktime(age_sec * NSEC_PER_SEC));
+                      use_cutoff = true;
+              #else
+                      return -EINVAL;
+              #endif
+                  }
+                  down_read(&zram->init_lock);
+                  if (!init_done(zram)) {
+                      up_read(&zram->init_lock);
+                      return -EINVAL;
+                  }
+                  for (index = 0; index < nr_pages; index++) {
+                      /*
+                       * Do not mark ZRAM_UNDER_WB slot as ZRAM_IDLE to close race.
+                       * See the comment in writeback_store.
+                       */
+                      zram_slot_lock(zram, index);
+                      if (zram_allocated(zram, index) &&
+                              !zram_test_flag(zram, index, ZRAM_UNDER_WB)) {
+              #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+                          if (!use_cutoff ||
+                                  ktime_after(cutoff_time,
+                                      zram->table[index].ac_time))
+                              zram_set_flag(zram, index, ZRAM_IDLE);
+              #else
+                          zram_set_flag(zram, index, ZRAM_IDLE);
+              #endif
+                      }
+                      zram_slot_unlock(zram, index);
+                  }
+                  up_read(&zram->init_lock);
+                  return len;
+              }
+              ''',
+          )
+          before(
+              SRC,
+              "static void reset_bdev(struct zram *zram)\n{",
+              r'''
+              static ssize_t writeback_limit_enable_store(struct device *dev,
+                      struct device_attribute *attr, const char *buf, size_t len)
+              {
+                  struct zram *zram = dev_to_zram(dev);
+                  u64 val;
+                  ssize_t ret = -EINVAL;
+                  if (kstrtoull(buf, 10, &val))
+                      return ret;
+                  down_read(&zram->init_lock);
+                  spin_lock(&zram->wb_limit_lock);
+                  zram->wb_limit_enable = val;
+                  spin_unlock(&zram->wb_limit_lock);
+                  up_read(&zram->init_lock);
+                  ret = len;
+                  return ret;
+              }
+              static ssize_t writeback_limit_enable_show(struct device *dev,
+                      struct device_attribute *attr, char *buf)
+              {
+                  bool val;
+                  struct zram *zram = dev_to_zram(dev);
+                  down_read(&zram->init_lock);
+                  spin_lock(&zram->wb_limit_lock);
+                  val = zram->wb_limit_enable;
+                  spin_unlock(&zram->wb_limit_lock);
+                  up_read(&zram->init_lock);
+                  return scnprintf(buf, PAGE_SIZE, "%d\n", val);
+              }
+              static ssize_t writeback_limit_store(struct device *dev,
+                      struct device_attribute *attr, const char *buf, size_t len)
+              {
+                  struct zram *zram = dev_to_zram(dev);
+                  u64 val;
+                  ssize_t ret = -EINVAL;
+                  if (kstrtoull(buf, 10, &val))
+                      return ret;
+                  down_read(&zram->init_lock);
+                  spin_lock(&zram->wb_limit_lock);
+                  zram->bd_wb_limit = val;
+                  spin_unlock(&zram->wb_limit_lock);
+                  up_read(&zram->init_lock);
+                  ret = len;
+                  return ret;
+              }
+              static ssize_t writeback_limit_show(struct device *dev,
+                      struct device_attribute *attr, char *buf)
+              {
+                  u64 val;
+                  struct zram *zram = dev_to_zram(dev);
+                  down_read(&zram->init_lock);
+                  spin_lock(&zram->wb_limit_lock);
+                  val = zram->bd_wb_limit;
+                  spin_unlock(&zram->wb_limit_lock);
+                  up_read(&zram->init_lock);
+                  return scnprintf(buf, PAGE_SIZE, "%llu\n", val);
+              }
+              ''',
+          )
 
-        export KCFLAGS="-Wno-error -Wno-array-bounds -Wno-stringop-overflow -Wno-misleading-indentation -Wno-use-after-free -Wno-frame-larger-than"
-        export HOSTCFLAGS="$KCFLAGS"
+          # 3. Backing device block accounting.
+          stmt_after(
+              SRC,
+              "set_bit(entry, zram->bitmap);\nspin_unlock(&zram->bitmap_lock);",
+              "atomic64_inc(&zram->stats.bd_count);",
+          )
+          stmt_after(SRC, "WARN_ON_ONCE(!was_set);", "atomic64_dec(&zram->stats.bd_count);")
+          stmt_before(
+              SRC,
+              "if (sync)\nreturn read_from_bdev_sync(zram, bvec, entry, parent);",
+              "atomic64_inc(&zram->stats.bd_reads);",
+          )
 
-        make O=out olddefconfig
-        make O=out modules_prepare
+          # 4. writeback_store: the idle / huge writeback trigger.
+          before(
+              SRC,
+              "static void zram_wb_clear(struct zram *zram, u32 index)\n{\nunsigned long entry;",
+              r'''
+              static void zram_writeback_failed(struct zram *zram, u32 index)
+              {
+                  zram_slot_lock(zram, index);
+                  zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+                  zram_clear_flag(zram, index, ZRAM_IDLE);
+                  zram_slot_unlock(zram, index);
+              }
+              #define HUGE_WRITEBACK 1
+              #define IDLE_WRITEBACK 2
+              static ssize_t writeback_store(struct device *dev,
+                      struct device_attribute *attr, const char *buf, size_t len)
+              {
+                  struct zram *zram = dev_to_zram(dev);
+                  unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+                  unsigned long index;
+                  struct bio_vec bvec;
+                  struct page *page;
+                  ssize_t ret, sz;
+                  char mode_buf[8];
+                  int mode = -1;
+                  unsigned long blk_idx = 0;
+                  sz = strscpy(mode_buf, buf, sizeof(mode_buf));
+                  if (sz <= 0)
+                      return -EINVAL;
+                  /* ignore trailing newline */
+                  if (mode_buf[sz - 1] == '\n')
+                      mode_buf[sz - 1] = 0x00;
+                  if (!strcmp(mode_buf, "idle"))
+                      mode = IDLE_WRITEBACK;
+                  else if (!strcmp(mode_buf, "huge"))
+                      mode = HUGE_WRITEBACK;
+                  if (mode == -1)
+                      return -EINVAL;
+                  down_read(&zram->init_lock);
+                  if (!init_done(zram)) {
+                      ret = -EINVAL;
+                      goto release_init_lock;
+                  }
+                  if (!zram->backing_dev) {
+                      ret = -ENODEV;
+                      goto release_init_lock;
+                  }
+                  page = alloc_page(GFP_KERNEL);
+                  if (!page) {
+                      ret = -ENOMEM;
+                      goto release_init_lock;
+                  }
+                  bvec.bv_page = page;
+                  bvec.bv_len = PAGE_SIZE;
+                  bvec.bv_offset = 0;
+                  for (index = 0; index < nr_pages; index++) {
+                      struct bio *bio;
+                      spin_lock(&zram->wb_limit_lock);
+                      if (zram->wb_limit_enable && !zram->bd_wb_limit) {
+                          spin_unlock(&zram->wb_limit_lock);
+                          pr_info("writeback_limit exhausted, stop writeback\n");
+                          ret = -EIO;
+                          break;
+                      }
+                      spin_unlock(&zram->wb_limit_lock);
+                      if (!blk_idx) {
+                          blk_idx = get_entry_bdev(zram);
+                          if (!blk_idx) {
+                              pr_info("Error: no free space in backing device\n");
+                              ret = -ENOSPC;
+                              break;
+                          }
+                      }
+                      zram_slot_lock(zram, index);
+                      if (!zram_allocated(zram, index))
+                          goto next;
+                      if (zram_test_flag(zram, index, ZRAM_WB) ||
+                              zram_test_flag(zram, index, ZRAM_SAME) ||
+                              zram_test_flag(zram, index, ZRAM_UNDER_WB))
+                          goto next;
+                      if (mode == IDLE_WRITEBACK &&
+                            !zram_test_flag(zram, index, ZRAM_IDLE))
+                          goto next;
+                      if (mode == HUGE_WRITEBACK &&
+                        !zram_test_flag(zram, index, ZRAM_HUGE))
+                          goto next;
+                      /*
+                       * Clearing ZRAM_UNDER_WB is duty of caller.
+                       * IOW, zram_free_page never clear it.
+                       */
+                      zram_set_flag(zram, index, ZRAM_UNDER_WB);
+                      /* Need for hugepage writeback racing */
+                      zram_set_flag(zram, index, ZRAM_IDLE);
+                      zram_slot_unlock(zram, index);
+                      if (zram_bvec_read(zram, &bvec, index, 0, NULL)) {
+                          zram_writeback_failed(zram, index);
+                          continue;
+                      }
+                      bio = bio_alloc(GFP_NOIO, 1);
+                      if (!bio) {
+                          zram_writeback_failed(zram, index);
+                          ret = -ENOMEM;
+                          break;
+                      }
+                      bio->bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);
+                      bio->bi_bdev = zram->bdev;
+                      if (!bio_add_page(bio, bvec.bv_page, bvec.bv_len,
+                                  bvec.bv_offset)) {
+                          bio_put(bio);
+                          zram_writeback_failed(zram, index);
+                          ret = -EIO;
+                          break;
+                      }
+                      bio->bi_rw = REQ_WRITE | REQ_SYNC;
+                      ret = submit_bio_wait(WRITE, bio);
+                      bio_put(bio);
+                      if (ret) {
+                          zram_writeback_failed(zram, index);
+                          continue;
+                      }
+                      atomic64_inc(&zram->stats.bd_writes);
+                      /*
+                       * We released zram_slot_lock so need to check if the slot was
+                       * changed. If there is freeing for the slot, we can catch it
+                       * easily by zram_allocated.
+                       * A subtle case is the slot is freed/reallocated/marked as
+                       * ZRAM_IDLE again. To close the race, idle_store doesn't
+                       * mark ZRAM_IDLE once it found the slot was ZRAM_UNDER_WB.
+                       * Thus, we could close the race by checking ZRAM_IDLE bit.
+                       */
+                      zram_slot_lock(zram, index);
+                      if (!zram_allocated(zram, index) ||
+                            !zram_test_flag(zram, index, ZRAM_IDLE)) {
+                          zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+                          zram_clear_flag(zram, index, ZRAM_IDLE);
+                          goto next;
+                      }
+                      zram_free_page(zram, index);
+                      zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+                      zram_set_flag(zram, index, ZRAM_WB);
+                      zram_set_element(zram, index, blk_idx);
+                      blk_idx = 0;
+                      atomic64_inc(&zram->stats.pages_stored);
+                      spin_lock(&zram->wb_limit_lock);
+                      if (zram->wb_limit_enable && zram->bd_wb_limit > 0)
+                          zram->bd_wb_limit -=  1UL << (PAGE_SHIFT - 12);
+                      spin_unlock(&zram->wb_limit_lock);
+              next:
+                      zram_slot_unlock(zram, index);
+                  }
+                  if (blk_idx)
+                      put_entry_bdev(zram, blk_idx);
+                  ret = len;
+                  __free_page(page);
+              release_init_lock:
+                  up_read(&zram->init_lock);
+                  return ret;
+              }
+              ''',
+          )
 
-    - name: Compile Zstd Module
-      run: |
-        export ARCH=arm64
-        export CROSS_COMPILE=aarch64-linux-gnu-
-        export CC=aarch64-linux-gnu-gcc
-        export HOSTCC=gcc
+          # 5. Reading or writing a slot clears ZRAM_IDLE, and now also updates ac_time.
+          # 这里修改 zram_accessed 为：清除 IDLE + 更新时间。
+          replace(
+              SRC,
+              "static void zram_accessed(struct zram *zram, u32 index) {};",
+              "static void zram_accessed(struct zram *zram, u32 index)\n"
+              "{\n"
+              "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n"
+              "#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)\n"
+              "\tzram->table[index].ac_time = ktime_get_boottime();\n"
+              "#endif\n"
+              "};",
+          )
 
-        make O=out \
-             KCFLAGS="-Wno-error -Wno-array-bounds -Wno-stringop-overflow -Wno-misleading-indentation -fcommon -Wno-frame-larger-than" \
-             M=$GITHUB_WORKSPACE/lib/zstd modules
+          # 5b. Overwriting a slot clears ZRAM_IDLE inside the same critical section.
+          replace(
+              SRC,
+              "zram_free_page(zram, index);\n\n"
+              "\tif (comp_len == PAGE_SIZE) {\n"
+              "\t\tzram_set_flag(zram, index, ZRAM_HUGE);",
+              "zram_free_page(zram, index);\n"
+              "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n\n"
+              "\tif (comp_len == PAGE_SIZE) {\n"
+              "\t\tzram_set_flag(zram, index, ZRAM_HUGE);",
+          )
 
-        echo "=== Searching for .ko files ==="
-        find $GITHUB_WORKSPACE -name "*.ko"
+          # 6. bd_stat.
+          before(
+              SRC,
+              "static ssize_t debug_stat_show(struct device *dev,",
+              r'''
+              #ifdef CONFIG_ZRAM_WRITEBACK
+              #define FOUR_K(x) ((x) * (1 << (PAGE_SHIFT - 12)))
+              static ssize_t bd_stat_show(struct device *dev,
+                      struct device_attribute *attr, char *buf)
+              {
+                  struct zram *zram = dev_to_zram(dev);
+                  ssize_t ret;
+                  down_read(&zram->init_lock);
+                  ret = scnprintf(buf, PAGE_SIZE,
+                      "%8llu %8llu %8llu\n",
+                          FOUR_K((u64)atomic64_read(&zram->stats.bd_count)),
+                          FOUR_K((u64)atomic64_read(&zram->stats.bd_reads)),
+                          FOUR_K((u64)atomic64_read(&zram->stats.bd_writes)));
+                  up_read(&zram->init_lock);
+                  return ret;
+              }
+              #endif
+              ''',
+          )
+          stmt_after(
+              SRC,
+              "static DEVICE_ATTR_RO(mm_stat);",
+              "#ifdef CONFIG_ZRAM_WRITEBACK\nstatic DEVICE_ATTR_RO(bd_stat);\n#endif",
+          )
 
-    - name: Upload zstd.ko Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: zstd-ko-modules-gcc11
-        path: |
-          out/lib/zstd/*.ko
-          lib/zstd/*.ko
-        if-no-files-found: error
+          # 7. Freeing a slot also drops ZRAM_IDLE and ac_time.
+          stmt_after(
+              SRC,
+              "zram_reset_access(zram, index);",
+              "if (zram_test_flag(zram, index, ZRAM_IDLE))\n"
+              "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n"
+              "#if defined(CONFIG_ZRAM_MEMORY_TRACKING) || defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)\n"
+              "zram->table[index].ac_time = 0;\n"
+              "#endif",
+          )
+
+          # 8. sysfs attributes.
+          stmt_after(SRC, "static DEVICE_ATTR_WO(mem_used_max);", "static DEVICE_ATTR_WO(idle);")
+          stmt_after(
+              SRC,
+              "static DEVICE_ATTR_RW(backing_dev);",
+              "static DEVICE_ATTR_WO(writeback);\n"
+              "static DEVICE_ATTR_RW(writeback_limit);\n"
+              "static DEVICE_ATTR_RW(writeback_limit_enable);",
+          )
+          stmt_after(SRC, "&dev_attr_mem_used_max.attr,", "&dev_attr_idle.attr,")
+          stmt_after(
+              SRC,
+              "&dev_attr_backing_dev.attr,",
+              "&dev_attr_writeback.attr,\n"
+              "&dev_attr_writeback_limit.attr,\n"
+              "&dev_attr_writeback_limit_enable.attr,",
+          )
+          stmt_after(
+              SRC,
+              "&dev_attr_mm_stat.attr,",
+              "#ifdef CONFIG_ZRAM_WRITEBACK\n"
+              "&dev_attr_bd_stat.attr,\n"
+              "#endif",
+          )
+
+          # 9. Per-device lock for the writeback limit.
+          stmt_after(
+              SRC,
+              "init_rwsem(&zram->init_lock);",
+              "#ifdef CONFIG_ZRAM_WRITEBACK\n"
+              "spin_lock_init(&zram->wb_limit_lock);\n"
+              "#endif",
+          )
+
+          # 10. direct_writeback switch.
+          before(
+              SRC,
+              "struct zram_work {\n"
+              "struct work_struct work;\n"
+              "struct zram *zram;",
+              r'''
+              static bool direct_writeback;
+              module_param(direct_writeback, bool, 0644);
+              MODULE_PARM_DESC(direct_writeback,
+                      "write incompressible pages to the backing device while they are swapped out (default off, use idle or huge writeback)");
+              ''',
+          )
+          replace(
+              SRC,
+              "if (zram_wb_enabled(zram) && allow_wb) {",
+              "if (direct_writeback && zram_wb_enabled(zram) && allow_wb) {",
+          )
+
+          print("zram writeback port applied: idle (with age), writeback, writeback_limit, "
+                "writeback_limit_enable, bd_stat, direct_writeback switch (off), "
+                "CONFIG_ZRAM_TRACK_ENTRY_ACTIME")
+          ZRAM_PORT_PYEOF
+          ZRAM_SRC=drivers/block/zram/zram_drv.c
+          for symbol in idle_store writeback_store writeback_limit_store writeback_limit_enable_store bd_stat_show; do
+            if ! grep -q "$symbol" "$ZRAM_SRC"; then
+              echo "::error::zram writeback port incomplete, $symbol is missing"
+              exit 1
+            fi
+          done
+          # 确认新配置和 ac_time 支持已引入
+          grep -q "config ZRAM_TRACK_ENTRY_ACTIME" drivers/block/zram/Kconfig || { echo "::error::Kconfig 缺少 CONFIG_ZRAM_TRACK_ENTRY_ACTIME"; exit 1; }
+          grep -q "use_cutoff" "$ZRAM_SRC" || { echo "::error::idle_store 未支持秒数"; exit 1; }
+          grep -q "CONFIG_ZRAM_TRACK_ENTRY_ACTIME" "$ZRAM_SRC" || { echo "::error::zram_drv.c 未引用 CONFIG_ZRAM_TRACK_ENTRY_ACTIME"; exit 1; }
+          echo "zram writeback port OK, new interfaces: idle, writeback, writeback_limit, writeback_limit_enable, bd_stat"
+          echo "zram access time tracking: CONFIG_ZRAM_TRACK_ENTRY_ACTIME + ac_time field enabled"
+          git --no-pager diff --stat -- drivers/block/zram/
+
+      - name: Fetch upstream zstd (meta/zstd dev)
+        if: ${{ inputs.zstd_dev }}
+        env:
+          ZSTD_REF: ${{ inputs.zstd_ref || '2a704a1c0f13a427081651d3e0e1380adbab3999' }}
+        run: |
+          case "$ZSTD_REF" in
+            dev) ;;
+            ''|*[!0-9a-fA-F]*) echo "::error::zstd_ref must be 'dev' or a full commit SHA, got: $ZSTD_REF"; exit 1 ;;
+          esac
+          if [ "$ZSTD_REF" != "dev" ] && [ "${#ZSTD_REF}" -ne 40 ]; then
+            echo "::error::zstd_ref must be 'dev' or a full 40-character commit SHA"
+            exit 1
+          fi
+          ZSTD_SRC="$RUNNER_TEMP/zstd-src"
+          rm -rf "$ZSTD_SRC"
+          git init -q "$ZSTD_SRC"
+          git -C "$ZSTD_SRC" remote add origin https://github.com/meta/zstd.git
+          git -C "$ZSTD_SRC" fetch -q --depth 1 origin "$ZSTD_REF"
+          git -C "$ZSTD_SRC" checkout -q --detach FETCH_HEAD
+          echo "zstd revision: $(git -C "$ZSTD_SRC" log -1 --format='%H %cd %s' --date=iso)"
+          grep -E '^#define ZSTD_VERSION_(MAJOR|MINOR|RELEASE)' "$ZSTD_SRC/lib/zstd.h"
+          echo "ZSTD_ACTUAL=$(git -C "$ZSTD_SRC" rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "KERNEL_TAG=-zstd-dev" >> "$GITHUB_ENV"
+
+      - name: Port upstream zstd into lib/zstd
+        if: ${{ inputs.zstd_dev }}
+        env:
+          ZSTD_LABEL: ${{ inputs.zstd_ref || '2a704a1c0f13a427081651d3e0e1380adbab3999' }}
+        run: |
+          python3 - "$GITHUB_WORKSPACE" "$RUNNER_TEMP/zstd-src" --ref "$ZSTD_LABEL ($ZSTD_ACTUAL)" <<'ZSTD_PORT_PYEOF'
+          #!/usr/bin/env python3
+          """Replace the old zstd library of the op5 kernel tree (Linux 4.4.205) with
+          upstream zstd from https://github.com/meta/zstd (dev branch).
+          Usage:
+              port_zstd_dev.py <kernel_tree> <zstd_source_tree> --ref <label>
+          """
+          import argparse
+          import os
+          import re
+          import shutil
+          import sys
+
+          OLD_ZSTD_MAKEFILE_ANCHOR = "zstd_compress-y := fse_compress.o huf_compress.o compress.o"
+          OLD_CRYPTO_ANCHOR = "ZSTD_CCtxWorkspaceBound"
+          OLD_PUBLIC_HEADER_ANCHOR = "ZSTD_CCtxWorkspaceBound"
+          XXHASH_ANCHOR = "xxh64_reset"
+
+          SKIP_FILES = {
+              "xxhash.c", "xxhash.h", "pool.c", "pool.h",
+              "threading.c", "threading.h", "zstdmt_compress.c", "zstdmt_compress.h",
+              "huf_decompress_amd64.S", "huf_decompress_amd64.S.objcopy",
+          }
+          LIBC_HEADERS = (
+              "stddef", "stdint", "stdlib", "string", "
