@@ -742,4 +742,595 @@ jobs:
               "huf_decompress_amd64.S", "huf_decompress_amd64.S.objcopy",
           }
           LIBC_HEADERS = (
-              "stddef", "stdint", "stdlib", "string", "
+              "stddef", "stdint", "stdlib", "string", "stdio", "assert", "limits",
+              "inttypes", "stdalign", "stdbool", "stdarg", "stdnoreturn",
+          )
+          LIBC_RE = re.compile(
+              r"^(\s*#\s*include\s*)<(" + "|".join(LIBC_HEADERS) + r")\.h>(.*)$")
+          XXHASH_QUOTED_RE = re.compile(r'^(\s*#\s*include\s*)"(?:\.\./common/)?xxhash\.h".*$')
+          ZSTD_VERSION_RE = re.compile(r"#define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)")
+
+          KERNEL_DEPS_H = r'''/* SPDX-License-Identifier: GPL-2.0+ OR BSD-3-Clause */
+          /* libc-free dependencies for building zstd inside the Linux kernel. */
+          #ifndef ZSTD_DEPS_COMMON
+          #define ZSTD_DEPS_COMMON
+          #include <linux/types.h>
+          #include <linux/stddef.h>
+          #include <linux/kernel.h>
+          #include <linux/string.h>
+          #include <linux/xxhash.h>
+          #undef INT_MAX
+          #define INT_MAX 0x7FFFFFFF
+          #undef UINT_MAX
+          #define UINT_MAX 0xFFFFFFFFU
+          #undef USHRT_MAX
+          #define USHRT_MAX 65535
+          #ifndef CHAR_BIT
+          #define CHAR_BIT 8
+          #endif
+          #define ZSTD_memcpy(d,s,n) __builtin_memcpy((d),(s),(n))
+          #define ZSTD_memmove(d,s,n) __builtin_memmove((d),(s),(n))
+          #define ZSTD_memset(d,s,n) __builtin_memset((d),(s),(n))
+          #define XXH64                   xxh64
+          #define XXH64_reset             xxh64_reset
+          #define XXH64_update            xxh64_update
+          #define XXH64_digest            xxh64_digest
+          #define XXH64_copy_state        xxh64_copy_state
+          #define XXH64_hash_t            uint64_t
+          #define XXH64_state_t           struct xxh64_state
+          #endif /* ZSTD_DEPS_COMMON */
+          #ifdef ZSTD_DEPS_NEED_MALLOC
+          #ifndef ZSTD_DEPS_MALLOC
+          #define ZSTD_DEPS_MALLOC
+          #define ZSTD_malloc(s) ({ (void)(s); NULL; })
+          #define ZSTD_free(p) ((void)(p))
+          #define ZSTD_calloc(n,s) ({ (void)(n); (void)(s); NULL; })
+          #endif
+          #endif
+          #ifdef ZSTD_DEPS_NEED_MATH64
+          #ifndef ZSTD_DEPS_MATH64
+          #define ZSTD_DEPS_MATH64
+          #include <linux/math64.h>
+          static uint64_t ZSTD_div64(uint64_t dividend, uint32_t divisor)
+          {
+                  return div64_u64(dividend, divisor);
+          }
+          #endif
+          #endif
+          #ifdef ZSTD_DEPS_NEED_ASSERT
+          #ifndef ZSTD_DEPS_ASSERT
+          #define ZSTD_DEPS_ASSERT
+          #include <linux/bug.h>
+          #define assert(x) WARN_ON(!(x))
+          #endif
+          #endif
+          #ifdef ZSTD_DEPS_NEED_IO
+          #ifndef ZSTD_DEPS_IO
+          #define ZSTD_DEPS_IO
+          #include <linux/printk.h>
+          #define ZSTD_DEBUG_PRINT(...) pr_debug(__VA_ARGS__)
+          #endif
+          #endif
+          '''
+
+          ZSTD_MAKEFILE_HEADER = '''# SPDX-License-Identifier: GPL-2.0+ OR BSD-3-Clause
+          # Upstream zstd {version} ({ref}), imported from https://github.com/meta/zstd
+          # for Linux 4.4 by port_zstd_dev.py. Do not edit by hand.
+          obj-$(CONFIG_ZSTD_COMPRESS) += zstd_compress.o
+          obj-$(CONFIG_ZSTD_DECOMPRESS) += zstd_decompress.o
+          ccflags-y += -DZSTD_LINUX_KERNEL -DZSTD_NO_INTRINSICS
+          zstd_compress-y := \\
+                          zstd_compress_module.o \\
+          '''
+
+          CRYPTO_ZSTD_C = '''/*
+           * Cryptographic API.
+           * Copyright (c) 2017-present, Facebook, Inc.
+           */
+          #include <linux/crypto.h>
+          #include <linux/init.h>
+          #include <linux/interrupt.h>
+          #include <linux/mm.h>
+          #include <linux/module.h>
+          #include <linux/net.h>
+          #include <linux/vmalloc.h>
+          #define ZSTD_STATIC_LINKING_ONLY
+          #include <linux/zstd.h>
+
+          #define ZSTD_DEF_LEVEL        3
+
+          struct zstd_ctx {
+                  ZSTD_CCtx *cctx;
+                  ZSTD_DCtx *dctx;
+                  void *cwksp;
+                  void *dwksp;
+          };
+
+          static int zstd_comp_init(struct zstd_ctx *ctx)
+          {
+                  int ret = 0;
+                  const size_t wksp_size = ZSTD_estimateCCtxSize(ZSTD_DEF_LEVEL);
+                  if (ZSTD_isError(wksp_size))
+                          return -EINVAL;
+                  ctx->cwksp = vzalloc(wksp_size);
+                  if (!ctx->cwksp) {
+                          ret = -ENOMEM;
+                          goto out;
+                  }
+                  ctx->cctx = ZSTD_initStaticCCtx(ctx->cwksp, wksp_size);
+                  if (!ctx->cctx) {
+                          ret = -EINVAL;
+                          goto out_free;
+                  }
+          out:
+                  return ret;
+          out_free:
+                  vfree(ctx->cwksp);
+                  ctx->cwksp = NULL;
+                  goto out;
+          }
+
+          static int zstd_decomp_init(struct zstd_ctx *ctx)
+          {
+                  int ret = 0;
+                  const size_t wksp_size = ZSTD_estimateDCtxSize();
+                  ctx->dwksp = vzalloc(wksp_size);
+                  if (!ctx->dwksp) {
+                          ret = -ENOMEM;
+                          goto out;
+                  }
+                  ctx->dctx = ZSTD_initStaticDCtx(ctx->dwksp, wksp_size);
+                  if (!ctx->dctx) {
+                          ret = -EINVAL;
+                          goto out_free;
+                  }
+          out:
+                  return ret;
+          out_free:
+                  vfree(ctx->dwksp);
+                  ctx->dwksp = NULL;
+                  goto out;
+          }
+
+          static void zstd_comp_exit(struct zstd_ctx *ctx)
+          {
+                  vfree(ctx->cwksp);
+                  ctx->cwksp = NULL;
+                  ctx->cctx = NULL;
+          }
+
+          static void zstd_decomp_exit(struct zstd_ctx *ctx)
+          {
+                  vfree(ctx->dwksp);
+                  ctx->dwksp = NULL;
+                  ctx->dctx = NULL;
+          }
+
+          static int __zstd_init(void *ctx)
+          {
+                  int ret;
+                  ret = zstd_comp_init(ctx);
+                  if (ret)
+                          return ret;
+                  ret = zstd_decomp_init(ctx);
+                  if (ret)
+                          zstd_comp_exit(ctx);
+                  return ret;
+          }
+
+          static int zstd_init(struct crypto_tfm *tfm)
+          {
+                  struct zstd_ctx *ctx = crypto_tfm_ctx(tfm);
+                  return __zstd_init(ctx);
+          }
+
+          static void __zstd_exit(void *ctx)
+          {
+                  zstd_comp_exit(ctx);
+                  zstd_decomp_exit(ctx);
+          }
+
+          static void zstd_exit(struct crypto_tfm *tfm)
+          {
+                  struct zstd_ctx *ctx = crypto_tfm_ctx(tfm);
+                  __zstd_exit(ctx);
+          }
+
+          static int __zstd_compress(const u8 *src, unsigned int slen,
+                                     u8 *dst, unsigned int *dlen, void *ctx)
+          {
+                  size_t out_len;
+                  struct zstd_ctx *zctx = ctx;
+                  out_len = ZSTD_compressCCtx(zctx->cctx, dst, *dlen, src, slen,
+                                              ZSTD_DEF_LEVEL);
+                  if (ZSTD_isError(out_len))
+                          return -EINVAL;
+                  *dlen = out_len;
+                  return 0;
+          }
+
+          static int zstd_compress(struct crypto_tfm *tfm, const u8 *src,
+                                   unsigned int slen, u8 *dst, unsigned int *dlen)
+          {
+                  struct zstd_ctx *ctx = crypto_tfm_ctx(tfm);
+                  return __zstd_compress(src, slen, dst, dlen, ctx);
+          }
+
+          static int __zstd_decompress(const u8 *src, unsigned int slen,
+                                       u8 *dst, unsigned int *dlen, void *ctx)
+          {
+                  size_t out_len;
+                  struct zstd_ctx *zctx = ctx;
+                  out_len = ZSTD_decompressDCtx(zctx->dctx, dst, *dlen, src, slen);
+                  if (ZSTD_isError(out_len))
+                          return -EINVAL;
+                  *dlen = out_len;
+                  return 0;
+          }
+
+          static int zstd_decompress(struct crypto_tfm *tfm, const u8 *src,
+                                     unsigned int slen, u8 *dst, unsigned int *dlen)
+          {
+                  struct zstd_ctx *ctx = crypto_tfm_ctx(tfm);
+                  return __zstd_decompress(src, slen, dst, dlen, ctx);
+          }
+
+          static struct crypto_alg alg = {
+                  .cra_name                = "zstd",
+                  .cra_flags                = CRYPTO_ALG_TYPE_COMPRESS,
+                  .cra_ctxsize                = sizeof(struct zstd_ctx),
+                  .cra_module                = THIS_MODULE,
+                  .cra_init                = zstd_init,
+                  .cra_exit                = zstd_exit,
+                  .cra_u                        = { .compress = {
+                  .coa_compress                = zstd_compress,
+                  .coa_decompress                = zstd_decompress } }
+          };
+
+          static int __init zstd_mod_init(void)
+          {
+                  int ret;
+                  ret = crypto_register_alg(&alg);
+                  if (ret)
+                          return ret;
+                  return ret;
+          }
+
+          static void __exit zstd_mod_fini(void)
+          {
+                  crypto_unregister_alg(&alg);
+          }
+
+          module_init(zstd_mod_init);
+          module_exit(zstd_mod_fini);
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("Zstd Compression Algorithm");
+          MODULE_ALIAS_CRYPTO("zstd");
+          '''
+
+          MODULE_C = '''// SPDX-License-Identifier: GPL-2.0+ OR BSD-3-Clause
+          /* Only carries the module metadata; the library itself is in this directory. */
+          #include <linux/module.h>
+          MODULE_LICENSE("Dual BSD/GPL");
+          MODULE_DESCRIPTION("Zstd {what}");
+          '''
+
+          def read(path):
+              with open(path, "rb") as handle:
+                  data = handle.read()
+              return data.replace(b"\r\n", b"\n").decode("utf-8")
+
+          def write(path, text):
+              with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                  handle.write(text)
+
+          def die(message):
+              sys.exit("ERROR: " + message)
+
+          def require(path, anchor, what, exactly_one=True):
+              if not os.path.isfile(path):
+                  die("%s not found, cannot %s" % (path, what))
+              text = read(path)
+              count = text.count(anchor)
+              if count == 0 or (exactly_one and count != 1):
+                  die("%s: expected %s occurrence of %r, found %d, cannot %s"
+                      % (path, "exactly one" if exactly_one else "at least one", anchor,
+                         count, what))
+              return text
+
+          def relpath(from_dir, to_path):
+              rel = os.path.relpath(to_path, from_dir)
+              return rel.replace(os.sep, "/")
+
+          def redirect_includes(path, deps_path, public):
+              text = read(path)
+              lines = []
+              changed = 0
+              for line in text.split("\n"):
+                  match = XXHASH_QUOTED_RE.match(line)
+                  if match:
+                      lines.append(match.group(1) + "<linux/xxhash.h>")
+                      changed += 1
+                      continue
+                  match = LIBC_RE.match(line)
+                  if match:
+                      if public:
+                          lines.extend([
+                              "#include <linux/types.h>",
+                              "#include <linux/stddef.h>",
+                              "#include <linux/kernel.h>",
+                          ])
+                      else:
+                          lines.append(match.group(1) + '"%s"' % deps_path)
+                      changed += 1
+                      continue
+                  lines.append(line)
+              if not public:
+                  leftover = [line for line in lines
+                              if re.match(r'^\s*#\s*include\s*"', line)
+                              and "xxhash.h" in line]
+                  if leftover:
+                      die("%s: quoted xxhash include left: %r" % (path, leftover[0]))
+              write(path, "\n".join(lines))
+              return changed
+
+          def source_units(directory):
+              names = []
+              for name in sorted(os.listdir(directory)):
+                  if name in SKIP_FILES or not name.endswith(".c"):
+                      continue
+                  names.append(name)
+              return names
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__,
+                                               formatter_class=argparse.RawDescriptionHelpFormatter)
+              parser.add_argument("kernel", help="kernel tree to modify")
+              parser.add_argument("zstd", help="checkout of https://github.com/meta/zstd")
+              parser.add_argument("--ref", default="unknown revision",
+                                  help="free text recorded in lib/zstd/Makefile")
+              args = parser.parse_args()
+              kernel = args.kernel
+              zstd_lib = os.path.join(args.zstd, "lib")
+              if not os.path.isfile(os.path.join(zstd_lib, "zstd.h")):
+                  die("%s does not look like a zstd checkout (lib/zstd.h missing)" % args.zstd)
+              version_text = read(os.path.join(zstd_lib, "zstd.h"))
+              version = {}
+              for name, value in ZSTD_VERSION_RE.findall(version_text):
+                  version[name] = int(value)
+              if sorted(version) != ["MAJOR", "MINOR", "RELEASE"]:
+                  die("cannot read ZSTD_VERSION_* from %s/zstd.h" % zstd_lib)
+              version_str = "%d.%d.%d" % (version["MAJOR"], version["MINOR"], version["RELEASE"])
+
+              old_makefile = os.path.join(kernel, "lib", "zstd", "Makefile")
+              require(old_makefile, OLD_ZSTD_MAKEFILE_ANCHOR, "replace the old zstd library")
+              crypto_c = os.path.join(kernel, "crypto", "zstd.c")
+              require(crypto_c, OLD_CRYPTO_ANCHOR, "rewrite crypto/zstd.c", exactly_one=False)
+              public_h = os.path.join(kernel, "include", "linux", "zstd.h")
+              require(public_h, OLD_PUBLIC_HEADER_ANCHOR, "replace include/linux/zstd.h",
+                      exactly_one=False)
+              require(os.path.join(kernel, "include", "linux", "xxhash.h"), XXHASH_ANCHOR,
+                      "map zstd onto the kernel xxhash", exactly_one=False)
+              require(os.path.join(kernel, "lib", "Makefile"),
+                      "obj-$(CONFIG_ZSTD_COMPRESS) += zstd/", "wire the new library in")
+
+              old_dir = os.path.join(kernel, "lib", "zstd")
+              for name in os.listdir(old_dir):
+                  if os.path.isdir(os.path.join(old_dir, name)):
+                      die("unexpected directory lib/zstd/%s, the old layout is flat" % name)
+
+              for symbol in ("ZSTD_estimateCCtxSize", "ZSTD_initStaticCCtx",
+                             "ZSTD_estimateDCtxSize", "ZSTD_initStaticDCtx",
+                             "ZSTD_compressCCtx", "ZSTD_decompressDCtx", "ZSTD_isError"):
+                  if not re.search(r"\b%s\s*\(" % symbol, version_text):
+                      die("upstream zstd.h does not declare %s" % symbol)
+
+              units = {}
+              for sub in ("common", "compress", "decompress"):
+                  directory = os.path.join(zstd_lib, sub)
+                  if not os.path.isdir(directory):
+                      die("missing %s" % directory)
+                  units[sub] = source_units(directory)
+                  if not units[sub]:
+                      die("no source files found in %s" % directory)
+              for name in ("zstd.h", "zstd_errors.h"):
+                  if not os.path.isfile(os.path.join(zstd_lib, name)):
+                      die("missing %s in the zstd checkout" % name)
+              if not os.path.isfile(os.path.join(zstd_lib, "common", "zstd_deps.h")):
+                  die("missing lib/common/zstd_deps.h in the zstd checkout")
+
+              for name in os.listdir(old_dir):
+                  path = os.path.join(old_dir, name)
+                  if os.path.isfile(path):
+                      os.remove(path)
+
+              for sub in ("common", "compress", "decompress"):
+                  src = os.path.join(zstd_lib, sub)
+                  dst = os.path.join(old_dir, sub)
+                  os.makedirs(dst)
+                  for name in sorted(os.listdir(src)):
+                      if name in SKIP_FILES:
+                          continue
+                      if os.path.isfile(os.path.join(src, name)):
+                          shutil.copyfile(os.path.join(src, name), os.path.join(dst, name))
+
+              shutil.copyfile(os.path.join(zstd_lib, "zstd.h"), os.path.join(old_dir, "zstd.h"))
+              shutil.copyfile(os.path.join(zstd_lib, "zstd_errors.h"),
+                              os.path.join(old_dir, "zstd_errors.h"))
+
+              deps = os.path.join(old_dir, "common", "zstd_deps.h")
+              write(deps, KERNEL_DEPS_H)
+              patched = 0
+              for root, _dirs, files in os.walk(old_dir):
+                  for name in files:
+                      if not name.endswith((".c", ".h")) or os.path.join(root, name) == deps:
+                          continue
+                      path = os.path.join(root, name)
+                      patched += redirect_includes(path, relpath(root, deps), public=False)
+
+              public_errors_h = os.path.join(kernel, "include", "linux", "zstd_errors.h")
+              shutil.copyfile(os.path.join(zstd_lib, "zstd.h"), public_h)
+              shutil.copyfile(os.path.join(zstd_lib, "zstd_errors.h"), public_errors_h)
+              patched += redirect_includes(public_h, None, public=True)
+              patched += redirect_includes(public_errors_h, None, public=True)
+
+              def objects(sub):
+                  return [sub + "/" + name[:-2] + ".o" for name in units[sub]]
+
+              makefile = ZSTD_MAKEFILE_HEADER.format(version=version_str, ref=args.ref)
+              makefile += "".join("                %s \\\n" % obj for obj in objects("compress"))
+              makefile = makefile.rstrip(" \\\n") + "\n\n"
+              makefile += "zstd_decompress-y := \\\n                zstd_decompress_module.o \\\n"
+              makefile += "".join("                %s \\\n" % obj for obj in objects("decompress"))
+              makefile = makefile.rstrip(" \\\n") + "\n\n"
+              makefile += "# Shared by the compressor and the decompressor.\n"
+              makefile += "zstd_common_objs := \\\n"
+              makefile += "".join("                %s \\\n" % obj for obj in objects("common"))
+              makefile = makefile.rstrip(" \\\n") + "\n\n"
+              makefile += (
+                  "zstd_compress-y += $(zstd_common_objs)\n"
+                  "ifneq ($(CONFIG_ZSTD_COMPRESS)$(CONFIG_ZSTD_DECOMPRESS),yy)\n"
+                  "        zstd_decompress-y += $(zstd_common_objs)\n"
+                  "endif\n")
+              write(old_makefile, makefile)
+              write(os.path.join(old_dir, "zstd_compress_module.c"),
+                    MODULE_C.format(what="Compressor"))
+              write(os.path.join(old_dir, "zstd_decompress_module.c"),
+                    MODULE_C.format(what="Decompressor"))
+              write(crypto_c, CRYPTO_ZSTD_C)
+
+              for obj in objects("common") + objects("compress") + objects("decompress"):
+                  src = os.path.join(old_dir, obj[:-2] + ".c")
+                  if not os.path.isfile(src):
+                      die("internal error: %s listed in Makefile but missing" % src)
+              print("zstd %s (%s) ported into %s" % (version_str, args.ref, kernel))
+              return 0
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          ZSTD_PORT_PYEOF
+          for check in "crypto/zstd.c:ZSTD_initStaticCCtx" "crypto/zstd.c:ZSTD_estimateDCtxSize" \
+                       "lib/zstd/Makefile:ZSTD_NO_INTRINSICS" "lib/zstd/common/zstd_deps.h:xxh64_reset" \
+                       "include/linux/zstd.h:ZSTD_initStaticCCtx"; do
+            file="${check%%:*}"
+            needle="${check#*:}"
+            grep -q "$needle" "$file" || { echo "::error::$file 中没有找到 $needle"; exit 1; }
+          done
+          [ ! -f lib/zstd/compress.c ] || { echo "::error::旧版 lib/zstd/compress.c 仍然存在"; exit 1; }
+          echo "zstd port OK"
+          git --no-pager diff --stat -- lib/zstd crypto/zstd.c include/linux/ || true
+
+      - name: Patch source (swappiness = 200)
+        run: |
+          sed -i 's/^int vm_swappiness = 60;/int vm_swappiness = 200;/' mm/vmscan.c
+          grep -q '^int vm_swappiness = 200;' mm/vmscan.c || { echo "::error::swappiness 默认值修改失败"; exit 1; }
+          python3 - <<'PY'
+          import re, pathlib, sys
+          p = pathlib.Path("kernel/sysctl.c")
+          s = p.read_text()
+          if "two_hundred" not in s:
+              s = re.sub(r"(static int one_hundred\s*=\s*100;)",
+                         r"\1\nstatic int two_hundred = 200;", s, count=1)
+          s2, n = re.subn(
+              r'(\.procname\s*=\s*"swappiness".*?\.extra2\s*=\s*)&one_hundred',
+              r'\1&two_hundred', s, flags=re.S)
+          p.write_text(s2)
+          if n == 0:
+              print("::error::sysctl swappiness 上限修改失败")
+              sys.exit(1)
+          print("swappiness = 200 修改成功。")
+          PY
+
+      - name: Configure kernel (APatch / KPM + ZRAM writeback + actime + 128 loop devices)
+        run: |
+          make O=out ARCH=$ARCH \
+               CROSS_COMPILE=aarch64-linux-gnu- \
+               CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+               $DEFCONFIG
+          # APatch 及 KPM 所需配置
+          ./scripts/config --file out/.config \
+            -e KALLSYMS -e KALLSYMS_ALL -e KPROBES -e KPROBE_EVENTS \
+            -d MODULE_SIG -d MODULE_SIG_FORCE
+          # zram 回写 + per-entry 访问时间跟踪
+          ./scripts/config --file out/.config \
+            -e ZRAM -e ZRAM_WRITEBACK -e ZSMALLOC -e BLK_DEV_LOOP \
+            -e ZRAM_TRACK_ENTRY_ACTIME
+          # zstd：库和 zram 使用的压缩算法都必须内建
+          ./scripts/config --file out/.config \
+            -e ZSTD_COMPRESS -e ZSTD_DECOMPRESS -e CRYPTO_ZSTD
+          # loop 设备数量：开机时预先创建 128 个 /dev/loopN
+          ./scripts/config --file out/.config \
+            --set-val BLK_DEV_LOOP_MIN_COUNT 128
+          make O=out ARCH=$ARCH olddefconfig
+          echo "---- 关键配置校验 ----"
+          for c in KALLSYMS_ALL KPROBES ZRAM ZRAM_WRITEBACK ZRAM_TRACK_ENTRY_ACTIME \
+                   BLK_DEV_LOOP ZSTD_COMPRESS ZSTD_DECOMPRESS CRYPTO_ZSTD; do
+            if grep -q "^CONFIG_${c}=y" out/.config; then
+              echo "OK   CONFIG_${c}=y"
+            else
+              echo "::error::CONFIG_${c} 未生效"
+              grep -E "^CONFIG_${c}" out/.config || true
+              exit 1
+            fi
+          done
+          if grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=128$" out/.config; then
+            echo "OK   CONFIG_BLK_DEV_LOOP_MIN_COUNT=128"
+          else
+            echo "::error::CONFIG_BLK_DEV_LOOP_MIN_COUNT=128 未生效，当前值:"
+            grep -E "^CONFIG_BLK_DEV_LOOP" out/.config || true
+            exit 1
+          fi
+
+      - name: Build kernel (GCC 11)
+        run: |
+          make -j"$(nproc)" O=out ARCH=$ARCH \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image Image.gz dtbs
+
+      - name: Verify upstream zstd was built in
+        if: ${{ inputs.zstd_dev }}
+        run: |
+          for o in lib/zstd/zstd_compress.o lib/zstd/zstd_decompress.o \
+                   lib/zstd/compress/zstd_preSplit.o lib/zstd/common/zstd_common.o \
+                   lib/zstd/decompress/zstd_decompress_block.o crypto/zstd.o; do
+            if [ -f "out/$o" ]; then
+              echo "OK   out/$o"
+            else
+              echo "::error::缺少 out/$o，新版 zstd 没有被编译"
+              exit 1
+            fi
+          done
+          for o in lib/zstd/compress.o lib/zstd/decompress.o lib/zstd/zstd_common.o; do
+            if [ -f "out/$o" ]; then
+              echo "::error::旧版 zstd 仍被编译：out/$o"
+              exit 1
+            fi
+          done
+          grep -qw "ZSTD_compressCCtx" out/System.map \
+            || { echo "::error::System.map 中没有 ZSTD_compressCCtx"; exit 1; }
+          echo "upstream zstd built into the kernel"
+
+      - name: Pack Recovery Flashable Zip (AnyKernel3)
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
+          cp out/arch/arm64/boot/Image.gz anykernel/
+          cp out/arch/arm64/boot/dtbs/*.dtb anykernel/ 2>/dev/null || true
+          cd anykernel
+          sed -i "s/^kernel.string=.*/kernel.string=blu_spark-zram-writeback${KERNEL_TAG}-APatchReady/" anykernel.sh
+          sed -i 's/^device.name1=.*/device.name1=cheeseburger/' anykernel.sh
+          sed -i 's/^device.name2=.*/device.name2=dumpling/' anykernel.sh
+          sed -i 's/^device.name3=.*/device.name3=/' anykernel.sh
+          sed -i 's/^device.name4=.*/device.name4=/' anykernel.sh
+          sed -i 's/^device.name5=.*/device.name5=/' anykernel.sh
+          sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' anykernel.sh
+          sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=0/' anykernel.sh
+          sed -i 's/^do.devicecheck=.*/do.devicecheck=0/' anykernel.sh
+          zip -r "../op5-zram-writeback-kernel-$(date +%Y%m%d-%H%M).zip" . -x '*.git*'
+
+      - name: Upload Flashable Zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: op5-zram-writeback-flashable-zip
+          path: op5-zram-writeback-kernel-*.zip
+          if-no-files-found: error
