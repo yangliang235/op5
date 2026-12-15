@@ -11,6 +11,12 @@ name: Build OP5 Kernel with zram writeback port (GCC 11)
 # 可选（默认开启）：把内核自带的旧版 zstd（1.3.x）整体替换为上游
 #   https://github.com/meta/zstd 的 dev 分支，默认固定在下面 ZSTD_REF 对应的提交。
 #   运行时可改填 dev（取最新）或另一个完整提交 SHA；取消勾选 zstd_dev 则保留旧版。
+#
+# 可选（默认开启）：把两项原本靠 KPM 加载的功能直接编进内核，不再需要 KPatch：
+#   cgroup_freezer   Linux 5.14 的 cgroup v2 冻结器（cgroup.freeze、cgroup.events 的 frozen）
+#   rekernel         Re:Kernel（https://github.com/Sakion-Team/Re-Kernel）：通过 netlink 报告
+#                    指向已冻结进程的 binder 事务、致命信号
+#   rekernel_network Re:Kernel 的网络部分：报告应用（uid >= 10000）收到的 TCP 数据
 # 其余步骤与 main.yml 保持一致（GCC 11、swappiness 200、APatch/KPM 配置、AnyKernel3）。
 
 on:
@@ -24,12 +30,24 @@ on:
         description: "zstd revision: full commit SHA, or dev for the latest"
         type: string
         default: "2a704a1c0f13a427081651d3e0e1380adbab3999"
+      cgroup_freezer:
+        description: "Build in the cgroup v2 freezer (cgroup.freeze / cgroup.events frozen)"
+        type: boolean
+        default: true
+      rekernel:
+        description: "Build in Re:Kernel (binder + signal reports over netlink)"
+        type: boolean
+        default: true
+      rekernel_network:
+        description: "Re:Kernel: also report inbound TCP data of apps (needs rekernel)"
+        type: boolean
+        default: true
 
 env:
   ARCH: arm64
   SUBARCH: arm64
   DEFCONFIG: blu_spark_defconfig
-  # 启用新版 zstd 时变为 -zstd-dev，用于刷机包名称
+  # 启用的新功能会追加到刷机包名称里，例如 -zstd-dev-cfv2-rekernel
   KERNEL_TAG: ""
 
 jobs:
@@ -709,6 +727,1246 @@ jobs:
           echo "zram writeback port OK, new interfaces: idle, writeback, writeback_limit, writeback_limit_enable, bd_stat"
           git --no-pager diff --stat -- drivers/block/zram/
 
+      - name: Port cgroup v2 freezer
+        if: ${{ inputs.cgroup_freezer }}
+        run: |
+          python3 - "$GITHUB_WORKSPACE" <<'CFV2_PORT_PYEOF'
+          #!/usr/bin/env python3
+          """Add the cgroup v2 freezer (Linux 5.14 interface) to the 4.4 cgroup core.
+
+          Usage:
+              port_cgroupv2_freeze.py <kernel_tree>
+
+          What userspace gets:
+              <cgroup v2 dir>/cgroup.freeze      write 1 / 0, read back the requested state
+              <cgroup v2 dir>/cgroup.events      extra line "frozen 0|1" (1 once every task
+                                                 of the cgroup is frozen)
+
+          How it works on 4.4:
+              * struct cgroup gets a requested state (freeze) and an effective one
+                (e_freeze: the cgroup itself or an ancestor is frozen).
+              * cgroup_v2_freezing(task) reports the effective state of the task's cgroup.
+                freezing_slow_path() consults it, so the regular freezer freezes these
+                tasks: freeze_task() wakes them into the refrigerator and they stay
+                there until the cgroup is thawed.
+              * While at least one cgroup is frozen the system-wide freezing counter is
+                held, which is what makes the fast path of freezing() reach the slow path.
+              * Tasks are frozen / woken when their cgroup changes state, when they
+                migrate and when they are forked in a frozen cgroup.
+              * cgroup.events gets a "modified" notification whenever a task enters or
+                leaves the refrigerator, so poll()/inotify() wake up as with upstream.
+
+          Every edit is anchored to existing source text; if an anchor is not found
+          exactly once the script exits with an error before anything else is touched.
+          This file is space-indented on purpose; leading 4-space groups become tabs in
+          the C code written to the kernel sources.
+          """
+
+          import os
+          import re
+          import sys
+          import textwrap
+
+          ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
+
+
+          def t(code):
+              """Dedent a snippet, turn each leading 4 spaces into one tab, drop blank border lines."""
+              lines = textwrap.dedent(code).strip("\n").split("\n")
+              out = []
+              for line in lines:
+                  stripped = line.lstrip(" ")
+                  depth = (len(line) - len(stripped)) // 4
+                  out.append("\t" * depth + stripped)
+              return "\n".join(out)
+
+
+          def rx(anchor):
+              """Regex for `anchor` that ignores how the source file is indented."""
+              lines = [re.escape(line.strip()) for line in anchor.strip("\n").split("\n")]
+              return re.compile(r"\s*".join(lines))
+
+
+          def load(path):
+              with open(path, encoding="utf-8") as handle:
+                  return handle.read()
+
+
+          def save(path, content):
+              with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                  handle.write(content)
+
+
+          def locate(path, content, anchor):
+              hits = list(rx(anchor).finditer(content))
+              if len(hits) != 1:
+                  sys.exit(
+                      "ERROR: cgroup v2 freezer port: expected 1 match in %s for:\n    %s\n"
+                      "       found %d matches. The kernel differs from the expected source."
+                      % (path, anchor.strip().split("\n")[0], len(hits))
+                  )
+              return hits[0]
+
+
+          def indent_of(content, pos):
+              """Leading whitespace of the line that contains offset `pos`."""
+              start = content.rfind("\n", 0, pos) + 1
+              line = content[start:]
+              return line[:len(line) - len(line.lstrip())]
+
+
+          def lay_out(text, base):
+              """Indent every line of `text` by `base`; preprocessor directives stay in column 0."""
+              out = []
+              for line in text.split("\n"):
+                  if line and not line.lstrip().startswith("#"):
+                      line = base + line
+                  out.append(line)
+              return "\n".join(out)
+
+
+          def before(path, anchor, code):
+              """Put `code` (top level, blank line after it) in front of the anchor line."""
+              content = load(path)
+              match = locate(path, content, anchor)
+              line_start = content.rfind("\n", 0, match.start()) + 1
+              if content[line_start:match.start()].strip():
+                  sys.exit("ERROR: cgroup v2 freezer port: anchor in %s is not at the start of "
+                           "a line: %s" % (path, anchor.strip().split("\n")[0]))
+              text = lay_out(t(code), indent_of(content, match.start()))
+              save(path, content[:line_start] + text + "\n\n" + content[line_start:])
+
+
+          def block(path, old, new):
+              """Replace the text matched by `old` with `new`. The first line of `new` takes the
+              place of the match; the others are laid out at the indentation of that line."""
+              content = load(path)
+              match = locate(path, content, old)
+              base = indent_of(content, match.start())
+              lines = t(new).split("\n")
+              if len(lines) > 1:
+                  text = lines[0] + "\n" + lay_out("\n".join(lines[1:]), base)
+              else:
+                  text = lines[0]
+              save(path, content[:match.start()] + text + content[match.end():])
+
+
+          def stmt_after(path, anchor, statement):
+              """Put `statement` on its own lines right after the line holding the end of `anchor`.
+              A statement line indented by 4 spaces relative to the others gets one extra tab."""
+              content = load(path)
+              match = locate(path, content, anchor)
+              base = indent_of(content, match.end() - 1)
+              text = "\n" + lay_out(t(statement), base)
+              save(path, content[:match.end()] + text + content[match.end():])
+
+
+          def stmt_before(path, anchor, statement):
+              """Put `statement` on its own lines in front of the line holding `anchor`."""
+              content = load(path)
+              match = locate(path, content, anchor)
+              base = indent_of(content, match.start())
+              line_start = content.rfind("\n", 0, match.start()) + 1
+              text = lay_out(t(statement), base) + "\n"
+              save(path, content[:line_start] + text + content[line_start:])
+
+
+          CGROUP_DEFS = os.path.join(ROOT, "include", "linux", "cgroup-defs.h")
+          FREEZER_H = os.path.join(ROOT, "include", "linux", "freezer.h")
+          FREEZER_C = os.path.join(ROOT, "kernel", "freezer.c")
+          CGROUP_C = os.path.join(ROOT, "kernel", "cgroup.c")
+
+          EVENTS_SHOW_OLD = r'''
+          static int cgroup_events_show(struct seq_file *seq, void *v)
+          {
+              seq_printf(seq, "populated %d\n",
+                     cgroup_is_populated(seq_css(seq)->cgroup));
+              return 0;
+          }
+          '''
+          EVENTS_SHOW_NEW = r'''
+          static int cgroup_events_show(struct seq_file *seq, void *v)
+          {
+              struct cgroup *cgrp = seq_css(seq)->cgroup;
+
+              seq_printf(seq, "populated %d\n", cgroup_is_populated(cgrp));
+          #ifdef CONFIG_FREEZER
+              seq_printf(seq, "frozen %d\n", cgroup_v2_frozen(cgrp));
+          #endif
+              return 0;
+          }
+          '''
+          BASE_FILES_OLD = r'''
+          .name = "cgroup.events",
+          .flags = CFTYPE_NOT_ON_ROOT,
+          .file_offset = offsetof(struct cgroup, events_file),
+          .seq_show = cgroup_events_show,
+          },
+          '''
+          BASE_FILES_NEW = r'''
+          .name = "cgroup.events",
+          .flags = CFTYPE_NOT_ON_ROOT,
+          .file_offset = offsetof(struct cgroup, events_file),
+          .seq_show = cgroup_events_show,
+          },
+          #ifdef CONFIG_FREEZER
+          {
+              .name = "cgroup.freeze",
+              .flags = CFTYPE_NOT_ON_ROOT,
+              .seq_show = cgroup_v2_freeze_show,
+              .write = cgroup_v2_freeze_write,
+          },
+          #endif
+          '''
+          DESTROY_ANCHOR = r'''
+          /* initiate massacre of all css's */
+          for_each_css(css, ssid, cgrp)
+          kill_css(css);
+          '''
+          CGROUP_FLAGS_ANCHOR = '/* "unsigned long" so bitops work */'
+
+          # Pre-flight: every anchor must exist exactly once before anything is modified.
+          PREFLIGHT = [
+              (CGROUP_DEFS, CGROUP_FLAGS_ANCHOR),
+              (FREEZER_H, "extern bool cgroup_freezing(struct task_struct *task);"),
+              (FREEZER_C, "if (pm_nosig_freezing || cgroup_freezing(p))"),
+              (FREEZER_C, "current->flags &= ~PF_FROZEN;\nspin_unlock_irq(&freezer_lock);"),
+              (CGROUP_C, "#include <linux/atomic.h>"),
+              (CGROUP_C, EVENTS_SHOW_OLD),
+              (CGROUP_C, BASE_FILES_OLD),
+              (CGROUP_C, "kernfs_activate(kn);"),
+              (CGROUP_C, "css_set_move_task(task, from_cset, to_cset, true);"),
+              (CGROUP_C, "css_set_move_task(child, NULL, cset, false);"),
+              (CGROUP_C, DESTROY_ANCHOR),
+          ]
+          for _path, _anchor in PREFLIGHT:
+              if not os.path.isfile(_path):
+                  sys.exit("ERROR: cgroup v2 freezer port: %s not found" % _path)
+              locate(_path, load(_path), _anchor)
+
+          # --------------------------------------------------------------------------
+          # include/linux/cgroup-defs.h: per-cgroup state
+          # --------------------------------------------------------------------------
+          block(
+              CGROUP_DEFS,
+              CGROUP_FLAGS_ANCHOR,
+              r'''
+          /* "unsigned long" so bitops work */
+          #ifdef CONFIG_FREEZER
+              /* cgroup v2 freezer: requested state and effective state */
+              struct {
+                  int freeze;
+                  int e_freeze;        /* this cgroup or an ancestor is frozen */
+              } v2freezer;
+          #endif
+              ''',
+          )
+
+          # --------------------------------------------------------------------------
+          # include/linux/freezer.h
+          # --------------------------------------------------------------------------
+          before(
+              FREEZER_H,
+              "extern bool cgroup_freezing(struct task_struct *task);",
+              r'''
+              #ifdef CONFIG_CGROUPS
+              extern bool cgroup_v2_freezing(struct task_struct *task);
+              extern void cgroup_v2_notify_frozen(struct task_struct *task);
+              #else /* !CONFIG_CGROUPS */
+              static inline bool cgroup_v2_freezing(struct task_struct *task)
+              {
+                  return false;
+              }
+              static inline void cgroup_v2_notify_frozen(struct task_struct *task) {}
+              #endif /* CONFIG_CGROUPS */
+              ''',
+          )
+
+          # --------------------------------------------------------------------------
+          # kernel/freezer.c
+          # --------------------------------------------------------------------------
+          block(
+              FREEZER_C,
+              "if (pm_nosig_freezing || cgroup_freezing(p))",
+              "if (pm_nosig_freezing || cgroup_freezing(p) || cgroup_v2_freezing(p))",
+          )
+          # A task that just entered or left the refrigerator may complete the frozen
+          # state of its cgroup: wake up readers of cgroup.events.
+          stmt_after(
+              FREEZER_C,
+              "current->flags &= ~PF_FROZEN;\nspin_unlock_irq(&freezer_lock);",
+              "#ifdef CONFIG_CGROUPS\ncgroup_v2_notify_frozen(current);\n#endif",
+          )
+
+          # --------------------------------------------------------------------------
+          # kernel/cgroup.c
+          # --------------------------------------------------------------------------
+          block(
+              CGROUP_C,
+              "#include <linux/atomic.h>",
+              "#include <linux/atomic.h>\n#include <linux/freezer.h>",
+          )
+
+          before(
+              CGROUP_C,
+              "static int cgroup_events_show(struct seq_file *seq, void *v)",
+              r'''
+              #ifdef CONFIG_FREEZER
+              /*
+               * cgroup v2 freezer: the user interface of the Linux 5.14 freezer on the
+               * 4.4 cgroup core.
+               *
+               * A task of a frozen cgroup is frozen by the regular freezer: freezing()
+               * reports true for it, freeze_task() makes it enter the refrigerator and
+               * it stays there until its cgroup is thawed again.
+               */
+
+              /* number of cgroups whose effective state is frozen, guarded by cgroup_mutex */
+              static int cgroup_v2_nr_frozen;
+
+              /*
+               * Keep the system-wide freezing counter non-zero while any cgroup is
+               * frozen, so that freezing() takes the slow path that asks
+               * cgroup_v2_freezing().
+               */
+              static void cgroup_v2_freezer_count(int delta)
+              {
+                  int old = cgroup_v2_nr_frozen;
+
+                  cgroup_v2_nr_frozen += delta;
+                  if (!old && cgroup_v2_nr_frozen)
+                      atomic_inc(&system_freezing_cnt);
+                  else if (old && !cgroup_v2_nr_frozen)
+                      atomic_dec(&system_freezing_cnt);
+              }
+
+              bool cgroup_v2_freezing(struct task_struct *task)
+              {
+                  struct cgroup *cgrp;
+                  bool ret;
+
+                  if (unlikely(!use_task_css_set_links))
+                      return false;
+
+                  rcu_read_lock();
+                  cgrp = task_css_set(task)->dfl_cgrp;
+                  ret = cgrp && cgrp->v2freezer.e_freeze;
+                  rcu_read_unlock();
+
+                  return ret;
+              }
+
+              void cgroup_v2_notify_frozen(struct task_struct *task)
+              {
+                  struct cgroup *cgrp;
+
+                  if (unlikely(!use_task_css_set_links))
+                      return;
+
+                  rcu_read_lock();
+                  cgrp = task_css_set(task)->dfl_cgrp;
+                  rcu_read_unlock();
+
+                  if (cgrp && cgroup_parent(cgrp))
+                      cgroup_file_notify(&cgrp->events_file);
+              }
+
+              /* Freeze or wake every task of @cgrp according to its effective state. */
+              static void cgroup_v2_apply_freeze(struct cgroup *cgrp)
+              {
+                  struct css_task_iter it;
+                  struct task_struct *task;
+
+                  css_task_iter_start(&cgrp->self, &it);
+                  while ((task = css_task_iter_next(&it))) {
+                      if (cgrp->v2freezer.e_freeze)
+                          freeze_task(task);
+                      else
+                          wake_up_process(task);
+                  }
+                  css_task_iter_end(&it);
+              }
+
+              /* Recompute the effective state of @cgrp and of all its descendants. */
+              static void cgroup_v2_update_freeze(struct cgroup *cgrp)
+              {
+                  struct cgroup_subsys_state *css;
+
+                  lockdep_assert_held(&cgroup_mutex);
+
+                  rcu_read_lock();
+                  css_for_each_descendant_pre(css, &cgrp->self) {
+                      struct cgroup *tcgrp = css->cgroup;
+                      struct cgroup *parent = cgroup_parent(tcgrp);
+                      int e_freeze;
+
+                      /* pre-order: the parent's effective state is already up to date */
+                      e_freeze = tcgrp->v2freezer.freeze ||
+                             (parent && parent->v2freezer.e_freeze);
+                      if (e_freeze == tcgrp->v2freezer.e_freeze)
+                          continue;
+
+                      tcgrp->v2freezer.e_freeze = e_freeze;
+                      cgroup_v2_freezer_count(e_freeze ? 1 : -1);
+                      cgroup_v2_apply_freeze(tcgrp);
+                  }
+                  rcu_read_unlock();
+              }
+
+              /* 1 once every task of a frozen cgroup is in the refrigerator */
+              static int cgroup_v2_frozen(struct cgroup *cgrp)
+              {
+                  struct css_task_iter it;
+                  struct task_struct *task;
+                  int frozen = 1;
+
+                  if (!cgrp->v2freezer.e_freeze)
+                      return 0;
+
+                  css_task_iter_start(&cgrp->self, &it);
+                  while ((task = css_task_iter_next(&it))) {
+                      if (!frozen(task)) {
+                          frozen = 0;
+                          break;
+                      }
+                  }
+                  css_task_iter_end(&it);
+
+                  return frozen;
+              }
+
+              static int cgroup_v2_freeze_show(struct seq_file *seq, void *v)
+              {
+                  seq_printf(seq, "%d\n", seq_css(seq)->cgroup->v2freezer.freeze);
+                  return 0;
+              }
+
+              static ssize_t cgroup_v2_freeze_write(struct kernfs_open_file *of,
+                                  char *buf, size_t nbytes, loff_t off)
+              {
+                  struct cgroup *cgrp;
+                  int freeze;
+
+                  if (kstrtoint(strstrip(buf), 0, &freeze) || freeze < 0 || freeze > 1)
+                      return -EINVAL;
+
+                  cgrp = cgroup_kn_lock_live(of->kn);
+                  if (!cgrp)
+                      return -ENOENT;
+
+                  if (freeze != cgrp->v2freezer.freeze) {
+                      cgrp->v2freezer.freeze = freeze;
+                      cgroup_v2_update_freeze(cgrp);
+                  }
+
+                  cgroup_kn_unlock(of->kn);
+
+                  return nbytes;
+              }
+              #endif /* CONFIG_FREEZER */
+              ''',
+          )
+
+          block(CGROUP_C, EVENTS_SHOW_OLD, EVENTS_SHOW_NEW)
+          block(CGROUP_C, BASE_FILES_OLD, BASE_FILES_NEW)
+
+          # New cgroups inherit the effective state of their parent. Placed right before
+          # the directory is activated, where nothing can fail any more.
+          stmt_before(
+              CGROUP_C,
+              "kernfs_activate(kn);",
+              "#ifdef CONFIG_FREEZER\n"
+              "/* the new cgroup inherits the effective state of its parent */\n"
+              "cgrp->v2freezer.e_freeze = parent->v2freezer.e_freeze;\n"
+              "if (cgrp->v2freezer.e_freeze)\n"
+              "    cgroup_v2_freezer_count(1);\n"
+              "#endif",
+          )
+
+          # Migration: a task keeps the state its new cgroup requires.
+          stmt_after(
+              CGROUP_C,
+              "css_set_move_task(task, from_cset, to_cset, true);",
+              "#ifdef CONFIG_FREEZER\n"
+              "if (to_cset->dfl_cgrp->v2freezer.e_freeze)\n"
+              "    freeze_task(task);\n"
+              "else if (frozen(task))\n"
+              "    wake_up_process(task);\n"
+              "#endif",
+          )
+
+          # fork(): a task created in a frozen cgroup has to be frozen as well.
+          stmt_after(
+              CGROUP_C,
+              "css_set_move_task(child, NULL, cset, false);",
+              "#ifdef CONFIG_FREEZER\n"
+              "/* a task forked in a frozen cgroup has to be frozen too */\n"
+              "if (cset->dfl_cgrp->v2freezer.e_freeze)\n"
+              "    freeze_task(child);\n"
+              "#endif",
+          )
+
+          # rmdir(): release the freezing count of a dying frozen cgroup.
+          stmt_before(
+              CGROUP_C,
+              DESTROY_ANCHOR,
+              "#ifdef CONFIG_FREEZER\n"
+              "/* a dying frozen cgroup must not keep the freezing counter up */\n"
+              "if (cgrp->v2freezer.e_freeze) {\n"
+              "    cgrp->v2freezer.e_freeze = 0;\n"
+              "    cgroup_v2_freezer_count(-1);\n"
+              "}\n"
+              "#endif",
+          )
+
+          print("cgroup v2 freezer port applied: cgroup.freeze, cgroup.events frozen, "
+                "freezing_slow_path, migrate, fork, rmdir")
+          CFV2_PORT_PYEOF
+
+          # 移植结果的独立复核
+          for check in "kernel/cgroup.c:cgroup_v2_freeze_write" "kernel/cgroup.c:cgroup_v2_notify_frozen" \
+                       "include/linux/cgroup-defs.h:v2freezer" "include/linux/freezer.h:cgroup_v2_freezing" \
+                       "kernel/freezer.c:cgroup_v2_freezing(p)"; do
+            file="${check%%:*}"
+            needle="${check#*:}"
+            grep -q "$needle" "$file" || { echo "::error::$file 中没有找到 $needle"; exit 1; }
+          done
+          echo "cgroup v2 freezer port OK: cgroup.freeze, cgroup.events frozen"
+          git --no-pager diff --stat -- kernel/cgroup.c kernel/freezer.c include/linux/cgroup-defs.h include/linux/freezer.h
+          echo "KERNEL_TAG=${KERNEL_TAG}-cfv2" >> "$GITHUB_ENV"
+
+      - name: Integrate Re-Kernel
+        if: ${{ inputs.rekernel }}
+        env:
+          REKERNEL_NETWORK: ${{ inputs.rekernel_network }}
+        run: |
+          EXTRA=""
+          [ "$REKERNEL_NETWORK" = "true" ] && EXTRA="--network"
+          python3 - "$GITHUB_WORKSPACE" $EXTRA <<'REKERNEL_PORT_PYEOF'
+          #!/usr/bin/env python3
+          """Build Re:Kernel into the kernel instead of loading it as a module.
+
+          Usage:
+              port_rekernel.py <kernel_tree> [--network]
+
+          Re:Kernel (https://github.com/Sakion-Team/Re-Kernel, GPL-2.0) reports, over a
+          netlink socket, the events a frozen application has to be woken up for, so that
+          a user space daemon can thaw it:
+
+              binder transactions and replies aimed at a frozen process
+              fatal signals (SIGKILL, SIGTERM, SIGABRT, SIGQUIT) sent to a frozen process
+              --network: inbound TCP packets that carry data for an application (uid >= 10000)
+
+          The user space interface is the one of Integrate/README.md: netlink unit 22-25
+          (kernel picks the first free one), destination port 100, the unit number is
+          published in /proc/rekernel/<unit>. Messages look like
+
+              type=Binder,bindertype=transaction,oneway=0,from_pid=...,from=...,target_pid=...,target=...;
+              type=Signal,signal=...,killer_pid=...,killer=...,dst_pid=...,dst=...;
+              type=Network,target=<uid>,proto=ipv4,data_len=<bytes>;
+
+          The daemon may send commands to the kernel socket: int 1 removes /proc/rekernel,
+          int 2 / int 3 followed by an int uid add / remove a uid to the network monitor
+          list. While the list is empty all application uids are reported, as in the
+          README version.
+
+          Adaptations for Linux 4.4:
+              * The netlink server is created at boot (late_initcall) instead of on the
+                first binder transaction.
+              * The network hook of the module version is a Netfilter LOCAL_IN hook that
+                needs skb_to_full_sk(), which 4.4 does not have. The same check is done
+                at the entry of tcp_v4_do_rcv() and tcp_v6_do_rcv(), where the socket is
+                known.
+              * JOBCTL_TRAP_FREEZE does not exist on 4.4; a task is "frozen" when it is
+                in the refrigerator or its cgroup asks it to freeze.
+
+          Every edit is anchored to existing source text; if an anchor is not found
+          exactly once the script exits with an error before anything else is touched.
+          This file is space-indented on purpose; leading 4-space groups become tabs in
+          the C code written to the kernel sources.
+          """
+
+          import os
+          import re
+          import sys
+          import textwrap
+
+          ROOT = None
+          NETWORK = "--network" in sys.argv[1:]
+          for arg in sys.argv[1:]:
+              if not arg.startswith("--"):
+                  ROOT = arg
+          ROOT = ROOT or "."
+
+
+          def t(code):
+              """Dedent a snippet, turn each leading 4 spaces into one tab, drop blank border lines."""
+              lines = textwrap.dedent(code).strip("\n").split("\n")
+              out = []
+              for line in lines:
+                  stripped = line.lstrip(" ")
+                  depth = (len(line) - len(stripped)) // 4
+                  out.append("\t" * depth + stripped)
+              return "\n".join(out)
+
+
+          def rx(anchor):
+              """Regex for `anchor` that ignores how the source file is indented."""
+              lines = [re.escape(line.strip()) for line in anchor.strip("\n").split("\n")]
+              return re.compile(r"\s*".join(lines))
+
+
+          def load(path):
+              with open(path, encoding="utf-8") as handle:
+                  return handle.read()
+
+
+          def save(path, content):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                  handle.write(content)
+
+
+          def die(message):
+              sys.exit("ERROR: Re:Kernel port: " + message)
+
+
+          def locate(path, content, anchor):
+              hits = list(rx(anchor).finditer(content))
+              if len(hits) != 1:
+                  die("expected 1 match in %s for:\n       %s\n       found %d matches. The kernel "
+                      "differs from the expected source."
+                      % (path, anchor.strip().split("\n")[0], len(hits)))
+              return hits[0]
+
+
+          def indent_of(content, pos):
+              """Leading whitespace of the line that contains offset `pos`."""
+              start = content.rfind("\n", 0, pos) + 1
+              line = content[start:]
+              return line[:len(line) - len(line.lstrip())]
+
+
+          def lay_out(text, base):
+              """Indent every line of `text` by `base`; preprocessor directives stay in column 0."""
+              out = []
+              for line in text.split("\n"):
+                  if line and not line.lstrip().startswith("#"):
+                      line = base + line
+                  out.append(line)
+              return "\n".join(out)
+
+
+          def before(path, anchor, code):
+              """Put `code` (top level, blank line after it) in front of the anchor line."""
+              content = load(path)
+              match = locate(path, content, anchor)
+              line_start = content.rfind("\n", 0, match.start()) + 1
+              if content[line_start:match.start()].strip():
+                  die("anchor in %s is not at the start of a line: %s"
+                      % (path, anchor.strip().split("\n")[0]))
+              text = lay_out(t(code), indent_of(content, match.start()))
+              save(path, content[:line_start] + text + "\n\n" + content[line_start:])
+
+
+          def stmt_after(path, anchor, statement):
+              """Put `statement` on its own lines right after the line holding the end of `anchor`.
+              A statement line indented by 4 spaces relative to the others gets one extra tab."""
+              content = load(path)
+              match = locate(path, content, anchor)
+              base = indent_of(content, match.end() - 1)
+              text = "\n" + lay_out(t(statement), base)
+              save(path, content[:match.end()] + text + content[match.end():])
+
+
+          def stmt_before(path, anchor, statement):
+              """Put `statement` on its own lines in front of the line holding `anchor`."""
+              content = load(path)
+              match = locate(path, content, anchor)
+              base = indent_of(content, match.start())
+              line_start = content.rfind("\n", 0, match.start()) + 1
+              text = lay_out(t(statement), base) + "\n"
+              save(path, content[:line_start] + text + content[line_start:])
+
+
+          def path(*parts):
+              return os.path.join(ROOT, *parts)
+
+
+          BINDER_C = path("drivers", "android", "binder.c")
+          SIGNAL_C = path("kernel", "signal.c")
+          TCP4_C = path("net", "ipv4", "tcp_ipv4.c")
+          TCP6_C = path("net", "ipv6", "tcp_ipv6.c")
+          DRIVERS_KCONFIG = path("drivers", "Kconfig")
+          DRIVERS_MAKEFILE = path("drivers", "Makefile")
+          REKERNEL_DIR = path("drivers", "rekernel")
+
+          BINDER_FUNC = "static void binder_transaction(struct binder_proc *proc,"
+          BINDER_CALL = "trace_binder_transaction(reply, t, target_node);"
+          SIGNAL_FUNC = ("int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,\n"
+                         "bool group)")
+          SIGNAL_RET = (SIGNAL_FUNC + "\n{\nunsigned long flags;\nint ret = -ESRCH;")
+          TCP4_FUNC = ("int tcp_v4_do_rcv(struct sock *sk, struct sk_buff *skb)\n{\n"
+                       "struct sock *rsk;")
+          TCP6_FUNC = ("static int tcp_v6_do_rcv(struct sock *sk, struct sk_buff *skb)\n{\n"
+                       "struct ipv6_pinfo *np = inet6_sk(sk);")
+
+          # --------------------------------------------------------------------------
+          # Sources of drivers/rekernel
+          # --------------------------------------------------------------------------
+          KCONFIG = '''menu "Re:Kernel"
+
+          config REKERNEL
+          \tbool "Re:Kernel reports for frozen applications"
+          \tdefault n
+          \thelp
+          \t  Built-in version of Re-Kernel (https://github.com/Sakion-Team/Re-Kernel).
+          \t  Reports, over a netlink socket, binder transactions and replies and
+          \t  fatal signals aimed at frozen applications, so that a user space
+          \t  daemon can thaw them.
+
+          config REKERNEL_NETWORK
+          \tbool "Report inbound TCP data of applications"
+          \tdepends on REKERNEL
+          \tdefault n
+          \thelp
+          \t  Also report inbound TCP packets that carry data for user applications
+          \t  (uid >= 10000), so that a frozen application that receives network
+          \t  data can be thawed.
+
+          endmenu
+          '''
+
+          MAKEFILE = "obj-$(CONFIG_REKERNEL) += rekernel.o\n"
+
+          REKERNEL_C = r'''
+          // SPDX-License-Identifier: GPL-2.0
+          /*
+           * Re:Kernel, built into the kernel.
+           *
+           * Reports over a netlink socket the events a frozen application has to be
+           * woken up for: binder transactions and replies aimed at it, fatal signals
+           * sent to it and inbound TCP data for it. A user space daemon receives
+           * "type=...,key=value,...;" messages on netlink unit 22-25, port 100, and
+           * thaws the process.
+           *
+           * Derived from Re-Kernel by Sakion Team
+           * (https://github.com/Sakion-Team/Re-Kernel), GPL-2.0, and adapted to
+           * Linux 4.4.
+           */
+
+          #define pr_fmt(fmt) "Re:Kernel: " fmt
+
+          #include <linux/init.h>
+          #include <linux/types.h>
+          #include <linux/cred.h>
+          #include <linux/freezer.h>
+          #include <linux/fs.h>
+          #include <linux/hash.h>
+          #include <linux/hashtable.h>
+          #include <linux/jiffies.h>
+          #include <linux/net.h>
+          #include <linux/netlink.h>
+          #include <linux/net_namespace.h>
+          #include <linux/proc_fs.h>
+          #include <linux/rcupdate.h>
+          #include <linux/sched.h>
+          #include <linux/seq_file.h>
+          #include <linux/signal.h>
+          #include <linux/skbuff.h>
+          #include <linux/slab.h>
+          #include <linux/socket.h>
+          #include <linux/tcp.h>
+          #include <linux/uaccess.h>
+          #include <linux/mutex.h>
+          #include <uapi/linux/android/binder.h>
+          #include <net/sock.h>
+
+          #define MIN_USERAPP_UID        10000
+          #define MAX_SYSTEM_UID        2000
+
+          #define NETLINK_REKERNEL_MIN    22
+          #define NETLINK_REKERNEL_MAX    26
+          #define USER_PORT        100
+
+          #define PACKET_SIZE        256
+          #define TOKEN_SIZE        140
+          #define PARCEL_OFFSET        16    /* where the interface token starts in a Parcel */
+
+          /* commands the daemon may send to the kernel socket */
+          #define RK_CMD_REMOVE_PROC    1
+          #define RK_CMD_ADD_MONITOR_NET    2
+          #define RK_CMD_DEL_MONITOR_NET    3
+
+          static const char * const binder_type[] = { "reply", "transaction" };
+
+          static struct sock *rekernel_nl;
+          static int rekernel_unit;
+
+          #ifdef CONFIG_PROC_FS
+          static struct proc_dir_entry *rekernel_dir;
+          static struct proc_dir_entry *rekernel_unit_entry;
+          static DEFINE_MUTEX(rekernel_proc_lock);
+
+          static int rekernel_unit_show(struct seq_file *m, void *v)
+          {
+              seq_printf(m, "%d\n", rekernel_unit);
+              return 0;
+          }
+
+          static int rekernel_unit_open(struct inode *inode, struct file *file)
+          {
+              return single_open(file, rekernel_unit_show, NULL);
+          }
+
+          static const struct file_operations rekernel_unit_fops = {
+              .open = rekernel_unit_open,
+              .read = seq_read,
+              .llseek = seq_lseek,
+              .release = single_release,
+          };
+          #endif /* CONFIG_PROC_FS */
+
+          /* Report @msg to the daemon. Usable from softirq context; without a listener
+           * netlink_unicast() only returns an error and frees the buffer.
+           */
+          static int rekernel_send(const char *msg, int len)
+          {
+              struct sk_buff *skb;
+              struct nlmsghdr *nlh;
+
+              if (!rekernel_nl)
+                  return -ENODEV;
+
+              skb = nlmsg_new(len, GFP_ATOMIC);
+              if (!skb)
+                  return -ENOMEM;
+
+              nlh = nlmsg_put(skb, 0, 0, rekernel_unit, len, 0);
+              if (!nlh) {
+                  nlmsg_free(skb);
+                  return -EMSGSIZE;
+              }
+              memcpy(nlmsg_data(nlh), msg, len);
+
+              return netlink_unicast(rekernel_nl, skb, USER_PORT, MSG_DONTWAIT);
+          }
+
+          /* true when @task is in the refrigerator or its cgroup asks it to freeze */
+          static bool line_is_frozen(struct task_struct *task)
+          {
+              struct task_struct *leader;
+
+              if (!task)
+                  return false;
+
+              leader = task->group_leader;
+              if (leader)
+                  task = leader;
+
+              return frozen(task) || freezing(task);
+          }
+
+          #ifdef CONFIG_REKERNEL_NETWORK
+          /* uids the daemon asked to be reported; while the list is empty every
+           * application uid is reported, as in the README version of Re:Kernel.
+           */
+          #define NET_UID_HASH_BITS    4
+          static DEFINE_HASHTABLE(net_uid_map, NET_UID_HASH_BITS);
+          static DEFINE_MUTEX(net_uid_lock);
+          static atomic_t net_uid_count = ATOMIC_INIT(0);
+
+          struct net_uid {
+              uid_t uid;
+              struct hlist_node node;
+              struct rcu_head rcu;
+          };
+
+          static bool net_uid_monitored(uid_t uid)
+          {
+              struct net_uid *entry;
+              bool found = false;
+
+              rcu_read_lock();
+              hash_for_each_possible_rcu(net_uid_map, entry, node, uid) {
+                  if (entry->uid == uid) {
+                      found = true;
+                      break;
+                  }
+              }
+              rcu_read_unlock();
+
+              return found;
+          }
+
+          static void net_uid_add(uid_t uid)
+          {
+              struct net_uid *entry;
+
+              mutex_lock(&net_uid_lock);
+              if (!net_uid_monitored(uid)) {
+                  entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+                  if (entry) {
+                      entry->uid = uid;
+                      hash_add_rcu(net_uid_map, &entry->node, uid);
+                      atomic_inc(&net_uid_count);
+                  }
+              }
+              mutex_unlock(&net_uid_lock);
+          }
+
+          static void net_uid_del(uid_t uid)
+          {
+              struct net_uid *entry;
+
+              mutex_lock(&net_uid_lock);
+              hash_for_each_possible_rcu(net_uid_map, entry, node, uid) {
+                  if (entry->uid == uid) {
+                      hash_del_rcu(&entry->node);
+                      kfree_rcu(entry, rcu);
+                      atomic_dec(&net_uid_count);
+                      break;
+                  }
+              }
+              mutex_unlock(&net_uid_lock);
+          }
+
+          /* One report per uid and interval is enough to get a frozen app thawed, and it
+           * keeps a busy download from flooding the daemon.
+           */
+          #define NET_REPORT_INTERVAL    msecs_to_jiffies(100)
+          #define NET_SLOTS        32
+          static u32 net_last_uid[NET_SLOTS];
+          static unsigned long net_last_jif[NET_SLOTS];
+
+          void rekernel_tcp_report(struct sock *sk, struct sk_buff *skb, int family)
+          {
+              const struct tcphdr *th = tcp_hdr(skb);
+              struct tcp_skb_cb *tcb = TCP_SKB_CB(skb);
+              char msg[PACKET_SIZE];
+              unsigned long now = jiffies;
+              uid_t uid;
+              int data_len;
+              u32 slot;
+
+              if (!rekernel_nl || !sk || !sk_fullsock(sk))
+                  return;
+
+              uid = sock_i_uid(sk).val;
+              if (uid < MIN_USERAPP_UID)
+                  return;
+
+              if (atomic_read(&net_uid_count) && !net_uid_monitored(uid))
+                  return;
+
+              data_len = (int)(tcb->end_seq - tcb->seq) - th->syn - th->fin;
+              if (data_len <= 0 && !th->syn && !th->fin && !th->rst)
+                  return;
+
+              slot = hash_32(uid, 5);
+              if (net_last_uid[slot] == uid && time_before(now, net_last_jif[slot]))
+                  return;
+              net_last_uid[slot] = uid;
+              net_last_jif[slot] = now + NET_REPORT_INTERVAL;
+
+              snprintf(msg, sizeof(msg), "type=Network,target=%d,proto=ipv%d,data_len=%d;",
+                   uid, family == AF_INET6 ? 6 : 4, data_len);
+              rekernel_send(msg, strlen(msg));
+          }
+          #endif /* CONFIG_REKERNEL_NETWORK */
+
+          static void rekernel_nl_recv(struct sk_buff *skb)
+          {
+              struct nlmsghdr *nlh;
+              int *cmd;
+
+              if (skb->len < NLMSG_SPACE(sizeof(int)))
+                  return;
+
+              nlh = nlmsg_hdr(skb);
+              cmd = nlmsg_data(nlh);
+
+              /* the first README version removed /proc/rekernel with this text */
+              if (nlmsg_len(nlh) >= 12 && !memcmp(cmd, "#proc_remove", 12))
+                  *cmd = RK_CMD_REMOVE_PROC;
+
+              switch (*cmd) {
+          #ifdef CONFIG_PROC_FS
+              case RK_CMD_REMOVE_PROC:
+                  mutex_lock(&rekernel_proc_lock);
+                  if (rekernel_unit_entry) {
+                      proc_remove(rekernel_unit_entry);
+                      rekernel_unit_entry = NULL;
+                  }
+                  if (rekernel_dir) {
+                      proc_remove(rekernel_dir);
+                      rekernel_dir = NULL;
+                  }
+                  mutex_unlock(&rekernel_proc_lock);
+                  break;
+          #endif
+          #ifdef CONFIG_REKERNEL_NETWORK
+              case RK_CMD_ADD_MONITOR_NET:
+              case RK_CMD_DEL_MONITOR_NET: {
+                  uid_t uid;
+
+                  if (nlmsg_len(nlh) < 2 * sizeof(int))
+                      break;
+                  uid = *((int *)cmd + 1);
+                  if (*cmd == RK_CMD_ADD_MONITOR_NET)
+                      net_uid_add(uid);
+                  else
+                      net_uid_del(uid);
+                  break;
+              }
+          #endif
+              default:
+                  break;
+              }
+          }
+
+          void rekernel_binder_report(bool reply, struct binder_transaction_data *tr,
+                          struct binder_proc *proc, struct binder_proc *target_proc)
+          {
+              struct task_struct *src, *dst;
+              char token[TOKEN_SIZE] = { 0 };
+              char msg[PACKET_SIZE];
+              uid_t src_uid, dst_uid;
+
+              if (!rekernel_nl || !tr || !proc || !target_proc)
+                  return;
+
+              src = proc->tsk;
+              dst = target_proc->tsk;
+              if (!src || !dst || proc->pid == target_proc->pid)
+                  return;
+
+              src_uid = task_uid(src).val;
+              dst_uid = task_uid(dst).val;
+
+              /* replies matter when a system server is frozen, calls when an app is */
+              if (reply) {
+                  if (dst_uid > MAX_SYSTEM_UID)
+                      return;
+              } else if (dst_uid <= MIN_USERAPP_UID) {
+                  return;
+              }
+
+              if (!line_is_frozen(dst) || src_uid == dst_uid)
+                  return;
+
+              /* Re:Kernel adds the interface token of some one-way calls */
+              if (!reply && (tr->flags & TF_ONE_WAY) && tr->code >= 29 && tr->code <= 32) {
+                  char data[TOKEN_SIZE];
+                  char *p = data + PARCEL_OFFSET;
+                  size_t size = min_t(size_t, tr->data_size, sizeof(data));
+                  int i = 0, j = PARCEL_OFFSET + 1;
+
+                  if (copy_from_user(data, (const char __user *)(unsigned long)tr->data.ptr.buffer,
+                             size))
+                      return;
+                  while (i < sizeof(token) - 1 && j < size && *p) {
+                      token[i++] = *p;
+                      j += 2;
+                      p += 2;
+                  }
+                  snprintf(msg, sizeof(msg),
+                       "type=Binder,bindertype=transaction,oneway=1,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;",
+                       proc->pid, src_uid, target_proc->pid, dst_uid, token,
+                       (int)tr->code);
+                  rekernel_send(msg, strlen(msg));
+                  return;
+              }
+
+              snprintf(msg, sizeof(msg),
+                   "type=Binder,bindertype=%s,oneway=%d,from_pid=%d,from=%d,target_pid=%d,target=%d;",
+                   reply ? binder_type[0] : binder_type[1],
+                   (tr->flags & TF_ONE_WAY) ? 1 : 0, proc->pid, src_uid,
+                   target_proc->pid, dst_uid);
+              rekernel_send(msg, strlen(msg));
+          }
+
+          void rekernel_signal_report(int sig, struct task_struct *dst)
+          {
+              char msg[PACKET_SIZE];
+
+              if (!rekernel_nl || !dst)
+                  return;
+
+              if (sig != SIGKILL && sig != SIGTERM && sig != SIGABRT && sig != SIGQUIT)
+                  return;
+              if (!line_is_frozen(dst))
+                  return;
+
+              snprintf(msg, sizeof(msg),
+                   "type=Signal,signal=%d,killer_pid=%d,killer=%d,dst_pid=%d,dst=%d;",
+                   sig, task_tgid_nr(current), task_uid(current).val,
+                   task_tgid_nr(dst), task_uid(dst).val);
+              rekernel_send(msg, strlen(msg));
+          }
+
+          static int __init rekernel_init(void)
+          {
+              struct netlink_kernel_cfg cfg = {
+                  .input = rekernel_nl_recv,
+              };
+
+              for (rekernel_unit = NETLINK_REKERNEL_MIN;
+                   rekernel_unit < NETLINK_REKERNEL_MAX; rekernel_unit++) {
+                  rekernel_nl = netlink_kernel_create(&init_net, rekernel_unit, &cfg);
+                  if (rekernel_nl)
+                      break;
+              }
+              if (!rekernel_nl) {
+                  pr_err("failed to create the netlink server\n");
+                  return -ENOSPC;
+              }
+
+          #ifdef CONFIG_PROC_FS
+              rekernel_dir = proc_mkdir("rekernel", NULL);
+              if (rekernel_dir) {
+                  char name[16];
+
+                  snprintf(name, sizeof(name), "%d", rekernel_unit);
+                  rekernel_unit_entry = proc_create(name, 0444, rekernel_dir,
+                                    &rekernel_unit_fops);
+              }
+          #endif
+
+              pr_info("ready: netlink unit %d, user port %d%s\n", rekernel_unit, USER_PORT,
+          #ifdef CONFIG_REKERNEL_NETWORK
+                  ", binder + signal + network reports"
+          #else
+                  ", binder + signal reports"
+          #endif
+                  );
+              return 0;
+          }
+          late_initcall(rekernel_init);
+          '''
+
+          # --------------------------------------------------------------------------
+          # Pre-flight
+          # --------------------------------------------------------------------------
+          if os.path.isdir(REKERNEL_DIR) and os.listdir(REKERNEL_DIR):
+              die("%s already exists and is not empty" % REKERNEL_DIR)
+
+          CHECKS = [
+              (BINDER_C, BINDER_FUNC),
+              (BINDER_C, BINDER_CALL),
+              (SIGNAL_C, SIGNAL_FUNC),
+              (SIGNAL_C, SIGNAL_RET),
+              (DRIVERS_MAKEFILE, "obj-$(CONFIG_OEM_DEBUG_SUPPORT)  += oneplus/"),
+          ]
+          if NETWORK:
+              CHECKS += [(TCP4_C, TCP4_FUNC), (TCP4_C, "struct sock *rsk;"),
+                         (TCP6_C, TCP6_FUNC), (TCP6_C, "struct sk_buff *opt_skb = NULL;")]
+          for _path, _anchor in CHECKS:
+              if not os.path.isfile(_path):
+                  die("%s not found" % _path)
+              locate(_path, load(_path), _anchor)
+
+          kconfig = load(DRIVERS_KCONFIG)
+          if "rekernel" in kconfig.lower():
+              die("%s already mentions Re:Kernel" % DRIVERS_KCONFIG)
+          last_endmenu = kconfig.rfind("endmenu")
+          if last_endmenu < 0 or kconfig[last_endmenu + len("endmenu"):].strip():
+              die("%s does not end with endmenu" % DRIVERS_KCONFIG)
+
+          makefile = load(DRIVERS_MAKEFILE)
+          if "rekernel" in makefile:
+              die("%s already mentions Re:Kernel" % DRIVERS_MAKEFILE)
+          if not makefile.endswith("\n"):
+              makefile += "\n"
+
+          # --------------------------------------------------------------------------
+          # drivers/rekernel
+          # --------------------------------------------------------------------------
+          save(os.path.join(REKERNEL_DIR, "Kconfig"), KCONFIG)
+          save(os.path.join(REKERNEL_DIR, "Makefile"), MAKEFILE)
+          save(os.path.join(REKERNEL_DIR, "rekernel.c"), t(REKERNEL_C) + "\n")
+
+          save(DRIVERS_KCONFIG, kconfig[:last_endmenu]
+               + 'source "drivers/rekernel/Kconfig"\n\n' + kconfig[last_endmenu:])
+          save(DRIVERS_MAKEFILE, makefile + "obj-$(CONFIG_REKERNEL) += rekernel/\n")
+
+          # --------------------------------------------------------------------------
+          # drivers/android/binder.c: report transactions aimed at frozen processes
+          # --------------------------------------------------------------------------
+          before(
+              BINDER_C,
+              BINDER_FUNC,
+              r'''
+              #ifdef CONFIG_REKERNEL
+              extern void rekernel_binder_report(bool reply, struct binder_transaction_data *tr,
+                                 struct binder_proc *proc, struct binder_proc *target_proc);
+              #endif
+              ''',
+          )
+          stmt_before(
+              BINDER_C,
+              BINDER_CALL,
+              "#ifdef CONFIG_REKERNEL\nrekernel_binder_report(reply, tr, proc, target_proc);\n#endif",
+          )
+
+          # --------------------------------------------------------------------------
+          # kernel/signal.c: report fatal signals sent to frozen processes
+          # --------------------------------------------------------------------------
+          before(
+              SIGNAL_C,
+              SIGNAL_FUNC,
+              r'''
+              #ifdef CONFIG_REKERNEL
+              extern void rekernel_signal_report(int sig, struct task_struct *dst);
+              #endif
+              ''',
+          )
+          stmt_after(SIGNAL_C, SIGNAL_RET, "#ifdef CONFIG_REKERNEL\nrekernel_signal_report(sig, p);\n#endif")
+
+          # --------------------------------------------------------------------------
+          # net/ipv4/tcp_ipv4.c, net/ipv6/tcp_ipv6.c: report inbound TCP data
+          # --------------------------------------------------------------------------
+          if NETWORK:
+              for tcp_c, func in ((TCP4_C, TCP4_FUNC), (TCP6_C, TCP6_FUNC)):
+                  before(
+                      tcp_c,
+                      func,
+                      r'''
+                      #ifdef CONFIG_REKERNEL_NETWORK
+                      extern void rekernel_tcp_report(struct sock *sk, struct sk_buff *skb, int family);
+                      #endif
+                      ''',
+                  )
+              stmt_after(TCP4_C, TCP4_FUNC,
+                         "#ifdef CONFIG_REKERNEL_NETWORK\nrekernel_tcp_report(sk, skb, AF_INET);\n#endif")
+              stmt_after(TCP6_C, "struct sk_buff *opt_skb = NULL;",
+                         "#ifdef CONFIG_REKERNEL_NETWORK\nrekernel_tcp_report(sk, skb, AF_INET6);\n#endif")
+
+          print("Re:Kernel integrated: drivers/rekernel, binder.c, signal.c%s"
+                % (", tcp_v4_do_rcv, tcp_v6_do_rcv" if NETWORK else ""))
+          REKERNEL_PORT_PYEOF
+
+          # 移植结果的独立复核
+          [ -f drivers/rekernel/rekernel.c ] || { echo "::error::缺少 drivers/rekernel/rekernel.c"; exit 1; }
+          for check in "drivers/android/binder.c:rekernel_binder_report(reply, tr, proc, target_proc)" \
+                       "kernel/signal.c:rekernel_signal_report(sig, p)" \
+                       "drivers/Kconfig:drivers/rekernel/Kconfig" "drivers/Makefile:obj-\$(CONFIG_REKERNEL) += rekernel/"; do
+            file="${check%%:*}"
+            needle="${check#*:}"
+            grep -qF "$needle" "$file" || { echo "::error::$file 中没有找到 $needle"; exit 1; }
+          done
+          if [ -n "$EXTRA" ]; then
+            grep -qF "rekernel_tcp_report(sk, skb, AF_INET)" net/ipv4/tcp_ipv4.c \
+              || { echo "::error::net/ipv4/tcp_ipv4.c 中没有网络钩子"; exit 1; }
+            grep -qF "rekernel_tcp_report(sk, skb, AF_INET6)" net/ipv6/tcp_ipv6.c \
+              || { echo "::error::net/ipv6/tcp_ipv6.c 中没有网络钩子"; exit 1; }
+            echo "KERNEL_TAG=${KERNEL_TAG}-rekernel-net" >> "$GITHUB_ENV"
+          else
+            echo "KERNEL_TAG=${KERNEL_TAG}-rekernel" >> "$GITHUB_ENV"
+          fi
+          echo "Re-Kernel port OK"
+          git --no-pager diff --stat -- drivers/android/binder.c kernel/signal.c drivers/Kconfig drivers/Makefile net/ipv4 net/ipv6
+
       - name: Fetch upstream zstd (meta/zstd dev)
         if: ${{ inputs.zstd_dev }}
         env:
@@ -731,8 +1989,8 @@ jobs:
           echo "zstd revision: $(git -C "$ZSTD_SRC" log -1 --format='%H %cd %s' --date=iso)"
           grep -E '^#define ZSTD_VERSION_(MAJOR|MINOR|RELEASE)' "$ZSTD_SRC/lib/zstd.h"
           echo "ZSTD_ACTUAL=$(git -C "$ZSTD_SRC" rev-parse HEAD)" >> "$GITHUB_ENV"
-          # 刷机包名称里标出这颗内核带有新版 zstd
-          echo "KERNEL_TAG=-zstd-dev" >> "$GITHUB_ENV"
+          # 刷机包名称里标出这颗内核带有新版 zstd（追加到已有标记之后）
+          echo "KERNEL_TAG=${KERNEL_TAG}-zstd-dev" >> "$GITHUB_ENV"
 
       - name: Port upstream zstd into lib/zstd
         if: ${{ inputs.zstd_dev }}
@@ -1441,7 +2699,11 @@ jobs:
           print("swappiness = 200 修改成功。")
           PY
 
-      - name: Configure kernel (APatch / KPM + ZRAM writeback + 128 loop devices)
+      - name: Configure kernel (APatch / KPM + ZRAM writeback + 128 loop devices + freezer / Re-Kernel)
+        env:
+          WITH_FREEZER: ${{ inputs.cgroup_freezer }}
+          WITH_REKERNEL: ${{ inputs.rekernel }}
+          WITH_REKERNEL_NETWORK: ${{ inputs.rekernel_network }}
         run: |
           make O=out ARCH=$ARCH \
                CROSS_COMPILE=aarch64-linux-gnu- \
@@ -1460,6 +2722,21 @@ jobs:
           # loop 设备数量：开机时预先创建 128 个 /dev/loopN
           ./scripts/config --file out/.config \
             --set-val BLK_DEV_LOOP_MIN_COUNT 128
+          # cgroup v2 冻结器：依赖 cgroup 和 freezer
+          if [ "$WITH_FREEZER" = "true" ]; then
+            ./scripts/config --file out/.config -e CGROUPS -e FREEZER
+          fi
+          # Re:Kernel（内建，不再是 KPM）
+          if [ "$WITH_REKERNEL" = "true" ]; then
+            ./scripts/config --file out/.config -e REKERNEL
+            if [ "$WITH_REKERNEL_NETWORK" = "true" ]; then
+              ./scripts/config --file out/.config -e REKERNEL_NETWORK
+            else
+              ./scripts/config --file out/.config -d REKERNEL_NETWORK
+            fi
+          else
+            ./scripts/config --file out/.config -d REKERNEL -d REKERNEL_NETWORK
+          fi
           make O=out ARCH=$ARCH olddefconfig
           echo "---- 关键配置校验 ----"
           for c in KALLSYMS_ALL KPROBES ZRAM ZRAM_WRITEBACK BLK_DEV_LOOP \
@@ -1471,6 +2748,20 @@ jobs:
               exit 1
             fi
           done
+          if [ "$WITH_FREEZER" = "true" ]; then
+            for c in CGROUPS FREEZER; do
+              grep -q "^CONFIG_${c}=y" out/.config || { echo "::error::CONFIG_${c} 未生效，cgroup v2 冻结器无法工作"; exit 1; }
+            done
+            echo "OK   CONFIG_CGROUPS=y CONFIG_FREEZER=y"
+          fi
+          if [ "$WITH_REKERNEL" = "true" ]; then
+            grep -q "^CONFIG_REKERNEL=y" out/.config || { echo "::error::CONFIG_REKERNEL 未生效"; exit 1; }
+            echo "OK   CONFIG_REKERNEL=y"
+            if [ "$WITH_REKERNEL_NETWORK" = "true" ]; then
+              grep -q "^CONFIG_REKERNEL_NETWORK=y" out/.config || { echo "::error::CONFIG_REKERNEL_NETWORK 未生效"; exit 1; }
+              echo "OK   CONFIG_REKERNEL_NETWORK=y"
+            fi
+          fi
           if grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=128$" out/.config; then
             echo "OK   CONFIG_BLK_DEV_LOOP_MIN_COUNT=128"
           else
@@ -1510,6 +2801,28 @@ jobs:
           grep -qw "ZSTD_compressCCtx" out/System.map \
             || { echo "::error::System.map 中没有 ZSTD_compressCCtx"; exit 1; }
           echo "upstream zstd built into the kernel"
+
+      - name: Verify cgroup v2 freezer and Re-Kernel were built in
+        env:
+          WITH_FREEZER: ${{ inputs.cgroup_freezer }}
+          WITH_REKERNEL: ${{ inputs.rekernel }}
+          WITH_REKERNEL_NETWORK: ${{ inputs.rekernel_network }}
+        run: |
+          if [ "$WITH_FREEZER" = "true" ]; then
+            for s in cgroup_v2_freezing cgroup_v2_freeze_write cgroup_v2_notify_frozen; do
+              grep -qw "$s" out/System.map || { echo "::error::System.map 中没有 $s，cgroup v2 冻结器没有被编入"; exit 1; }
+            done
+            echo "OK   cgroup v2 freezer is built in"
+          fi
+          if [ "$WITH_REKERNEL" = "true" ]; then
+            for s in rekernel_init rekernel_binder_report rekernel_signal_report; do
+              grep -qw "$s" out/System.map || { echo "::error::System.map 中没有 $s，Re-Kernel 没有被编入"; exit 1; }
+            done
+            if [ "$WITH_REKERNEL_NETWORK" = "true" ]; then
+              grep -qw "rekernel_tcp_report" out/System.map || { echo "::error::System.map 中没有 rekernel_tcp_report"; exit 1; }
+            fi
+            echo "OK   Re-Kernel is built in"
+          fi
 
       - name: Pack Recovery Flashable Zip (AnyKernel3)
         run: |
