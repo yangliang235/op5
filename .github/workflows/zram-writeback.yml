@@ -1,4 +1,4 @@
-name: Build OP5 Kernel with zram writeback port (GCC 11)
+name: Build OP5 Kernel with zram writeback + Re:Kernel
 
 # 在编译前给 4.4 内核的 zram 驱动移植新版回写接口：
 #   /sys/block/zramX/idle
@@ -8,15 +8,22 @@ name: Build OP5 Kernel with zram writeback port (GCC 11)
 #   /sys/block/zramX/bd_stat
 # 并把开机时预创建的 loop 设备数量设为 128（CONFIG_BLK_DEV_LOOP_MIN_COUNT=128）。
 #
+# 本次新增：集成 Sakion-Team/Re-Kernel，并开启其网络上报功能
+#   （CONFIG_REKERNEL_NETWORK=y）。移植脚本 tools/port_rekernel.py 会：
+#   * 安装 drivers/rekernel/（含网络功能）
+#   * 在 kernel/signal.c 与 drivers/android/binder.c 注入上报钩子
+#   * 自动探测目标树的 binder 布局与冻结 API 形态
+#
+# 规避上游 README 末尾提到的问题：
+#   上游 rekernel.h 直接使用 task->jobctl & JOBCTL_TRAP_FREEZE，
+#   该宏只存在于回移了 freezer v2 的内核（5.x 及部分回移）。
+#   4.4 的 include/linux/freezer.h 里根本没有这个宏，照抄必然编译失败。
+#   本移植改用 4.4 真实存在的 frozen()（PF_FROZEN）语义，
+#   并仅在目标树确实提供 JOBCTL_TRAP_FREEZE 时才启用 jobctl 分支。
+#
 # 可选（默认开启）：把内核自带的旧版 zstd（1.3.x）整体替换为上游
 #   https://github.com/meta/zstd 的 dev 分支，默认固定在下面 ZSTD_REF 对应的提交。
 #   运行时可改填 dev（取最新）或另一个完整提交 SHA；取消勾选 zstd_dev 则保留旧版。
-#
-# 可选（默认开启）：把两项原本靠 KPM 加载的功能直接编进内核，不再需要 KPatch：
-#   cgroup_freezer   Linux 5.14 的 cgroup v2 冻结器（cgroup.freeze、cgroup.events 的 frozen）
-#   rekernel         Re:Kernel（https://github.com/Sakion-Team/Re-Kernel）：通过 netlink 报告
-#                    指向已冻结进程的 binder 事务、致命信号
-#   rekernel_network Re:Kernel 的网络部分：报告应用（uid >= 10000）收到的 TCP 数据
 # 其余步骤与 main.yml 保持一致（GCC 11、swappiness 200、APatch/KPM 配置、AnyKernel3）。
 
 on:
@@ -30,16 +37,12 @@ on:
         description: "zstd revision: full commit SHA, or dev for the latest"
         type: string
         default: "2a704a1c0f13a427081651d3e0e1380adbab3999"
-      cgroup_freezer:
-        description: "Build in the cgroup v2 freezer (cgroup.freeze / cgroup.events frozen)"
-        type: boolean
-        default: true
       rekernel:
-        description: "Build in Re:Kernel (binder + signal reports over netlink)"
+        description: "Integrate Re:Kernel (tombstone / signal / network reporting)"
         type: boolean
         default: true
       rekernel_network:
-        description: "Re:Kernel: also report inbound TCP data of apps (needs rekernel)"
+        description: "Enable Re:Kernel network reporting (needs netfilter)"
         type: boolean
         default: true
 
@@ -47,7 +50,7 @@ env:
   ARCH: arm64
   SUBARCH: arm64
   DEFCONFIG: blu_spark_defconfig
-  # 启用的新功能会追加到刷机包名称里，例如 -zstd-dev-cfv2-rekernel
+  # 启用新版 zstd 时变为 -zstd-dev，用于刷机包名称
   KERNEL_TAG: ""
 
 jobs:
@@ -81,7 +84,6 @@ jobs:
           #!/usr/bin/env python3
           """
           Port the newer zram writeback interface to the Linux 4.4 zram driver.
-
           Adds to drivers/block/zram:
             - /sys/block/zramX/idle                      (mark stored pages as idle)
             - /sys/block/zramX/writeback                 (idle / huge writeback trigger)
@@ -91,28 +93,21 @@ jobs:
             - /sys/module/zram/parameters/direct_writeback
               (off: incompressible pages stay in zram until an idle / huge writeback;
                on: the original 4.4 behaviour, written to the backing device at once)
-
           Based on the upstream Linux zram patches "zram: support idle/huge
           writeback", "zram: introduce writeback_limit" and "zram: introduce bd_stat",
           adapted to the 4.4 block layer API (bi_bdev / bi_rw / submit_bio_wait).
-
           Every edit is anchored to existing source text. If an anchor is not found
           exactly once the script exits with an error so the build stops.
-
           This file is space-indented on purpose; leading 4-space groups are turned
           into tabs when C code is written to the kernel sources.
           """
-
           import os
           import re
           import sys
           import textwrap
-
           ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
           SRC = os.path.join(ROOT, "drivers", "block", "zram", "zram_drv.c")
           HDR = os.path.join(ROOT, "drivers", "block", "zram", "zram_drv.h")
-
-
           def t(code):
               """Dedent a snippet and convert each leading 4 spaces into one tab."""
               lines = textwrap.dedent(code).split("\n")
@@ -122,24 +117,16 @@ jobs:
                   depth = (len(line) - len(stripped)) // 4
                   out.append("\t" * depth + stripped)
               return "\n".join(out)
-
-
           def rx(anchor):
               """Regex for `anchor` that ignores how the source file is indented."""
               lines = [re.escape(line.strip()) for line in anchor.strip("\n").split("\n")]
               return re.compile(r"\s*".join(lines))
-
-
           def load(path):
               with open(path, encoding="utf-8") as handle:
                   return handle.read()
-
-
           def save(path, content):
               with open(path, "w", encoding="utf-8", newline="\n") as handle:
                   handle.write(content)
-
-
           def locate(path, content, anchor):
               hits = list(rx(anchor).finditer(content))
               if len(hits) != 1:
@@ -149,26 +136,18 @@ jobs:
                       % (path, anchor.strip().split("\n")[0], len(hits))
                   )
               return hits[0]
-
-
           def before(path, anchor, code):
               content = load(path)
               match = locate(path, content, anchor)
               save(path, content[: match.start()] + t(code).lstrip("\n") + content[match.start():])
-
-
           def after(path, anchor, code):
               content = load(path)
               match = locate(path, content, anchor)
               save(path, content[: match.end()] + t(code).lstrip("\n") + content[match.end():])
-
-
           def indent_of(content, pos):
               """Leading whitespace of the line that contains offset `pos`."""
               start = content.rfind("\n", 0, pos) + 1
               return content[start:pos]
-
-
           def emit(statement, base):
               """Lay out a statement: every line starts at `base`; preprocessor
               directives always start at column 0."""
@@ -177,8 +156,6 @@ jobs:
                   pad = "" if line.lstrip().startswith("#") else base
                   out.append(pad + line)
               return "\n".join(out)
-
-
           def stmt_after(path, anchor, statement):
               """Put `statement` on its own line right after the line holding `anchor`."""
               content = load(path)
@@ -186,8 +163,6 @@ jobs:
               base = indent_of(content, match.start())
               text = "\n" + emit(statement, base)
               save(path, content[: match.end()] + text + content[match.end():])
-
-
           def stmt_before(path, anchor, statement):
               """Put `statement` on its own line right before the line holding `anchor`."""
               content = load(path)
@@ -196,18 +171,13 @@ jobs:
               line_start = content.rfind("\n", 0, match.start()) + 1
               text = emit(statement, base) + "\n" + base
               save(path, content[:line_start] + text + content[match.start():])
-
-
           def replace(path, old, new):
               content = load(path)
               match = locate(path, content, old)
               save(path, content[: match.start()] + new + content[match.end():])
-
-
           # --------------------------------------------------------------------------
           # zram_drv.h
           # --------------------------------------------------------------------------
-
           replace(
               HDR,
               "ZRAM_HUGE,\t/* Incompressible page */",
@@ -215,7 +185,6 @@ jobs:
               "\tZRAM_UNDER_WB,\t/* page is under writeback */\n"
               "\tZRAM_IDLE,\t/* not accessed page since last idle marking */",
           )
-
           # Backing device statistics (bd_stat).
           replace(
               HDR,
@@ -227,7 +196,6 @@ jobs:
               "\tatomic64_t bd_writes;\t\t/* no. of writes to backing device */\n"
               "#endif",
           )
-
           replace(
               HDR,
               "#ifdef CONFIG_ZRAM_WRITEBACK\nstruct file *backing_dev;",
@@ -238,11 +206,9 @@ jobs:
               "\n"
               "\tstruct file *backing_dev;",
           )
-
           # --------------------------------------------------------------------------
           # zram_drv.c
           # --------------------------------------------------------------------------
-
           # 1. Forward declaration used by writeback_store.
           before(
               SRC,
@@ -252,10 +218,8 @@ jobs:
               static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
                               u32 index, int offset, struct bio *bio);
               #endif
-
               ''',
           )
-
           # 2. idle_store, writeback_limit(_enable) and bd_stat_show.
           before(
               SRC,
@@ -269,24 +233,19 @@ jobs:
                   unsigned long index;
                   char mode_buf[8];
                   ssize_t sz;
-
                   sz = strscpy(mode_buf, buf, sizeof(mode_buf));
                   if (sz <= 0)
                       return -EINVAL;
-
                   /* ignore trailing new line */
                   if (mode_buf[sz - 1] == '\n')
                       mode_buf[sz - 1] = 0x00;
-
                   if (strcmp(mode_buf, "all"))
                       return -EINVAL;
-
                   down_read(&zram->init_lock);
                   if (!init_done(zram)) {
                       up_read(&zram->init_lock);
                       return -EINVAL;
                   }
-
                   for (index = 0; index < nr_pages; index++) {
                       /*
                        * Do not mark ZRAM_UNDER_WB slot as ZRAM_IDLE to close race.
@@ -298,15 +257,11 @@ jobs:
                           zram_set_flag(zram, index, ZRAM_IDLE);
                       zram_slot_unlock(zram, index);
                   }
-
                   up_read(&zram->init_lock);
-
                   return len;
               }
-
               ''',
           )
-
           before(
               SRC,
               "static void reset_bdev(struct zram *zram)\n{",
@@ -317,73 +272,58 @@ jobs:
                   struct zram *zram = dev_to_zram(dev);
                   u64 val;
                   ssize_t ret = -EINVAL;
-
                   if (kstrtoull(buf, 10, &val))
                       return ret;
-
                   down_read(&zram->init_lock);
                   spin_lock(&zram->wb_limit_lock);
                   zram->wb_limit_enable = val;
                   spin_unlock(&zram->wb_limit_lock);
                   up_read(&zram->init_lock);
                   ret = len;
-
                   return ret;
               }
-
               static ssize_t writeback_limit_enable_show(struct device *dev,
                       struct device_attribute *attr, char *buf)
               {
                   bool val;
                   struct zram *zram = dev_to_zram(dev);
-
                   down_read(&zram->init_lock);
                   spin_lock(&zram->wb_limit_lock);
                   val = zram->wb_limit_enable;
                   spin_unlock(&zram->wb_limit_lock);
                   up_read(&zram->init_lock);
-
                   return scnprintf(buf, PAGE_SIZE, "%d\n", val);
               }
-
               static ssize_t writeback_limit_store(struct device *dev,
                       struct device_attribute *attr, const char *buf, size_t len)
               {
                   struct zram *zram = dev_to_zram(dev);
                   u64 val;
                   ssize_t ret = -EINVAL;
-
                   if (kstrtoull(buf, 10, &val))
                       return ret;
-
                   down_read(&zram->init_lock);
                   spin_lock(&zram->wb_limit_lock);
                   zram->bd_wb_limit = val;
                   spin_unlock(&zram->wb_limit_lock);
                   up_read(&zram->init_lock);
                   ret = len;
-
                   return ret;
               }
-
               static ssize_t writeback_limit_show(struct device *dev,
                       struct device_attribute *attr, char *buf)
               {
                   u64 val;
                   struct zram *zram = dev_to_zram(dev);
-
                   down_read(&zram->init_lock);
                   spin_lock(&zram->wb_limit_lock);
                   val = zram->bd_wb_limit;
                   spin_unlock(&zram->wb_limit_lock);
                   up_read(&zram->init_lock);
-
                   return scnprintf(buf, PAGE_SIZE, "%llu\n", val);
               }
-
               ''',
           )
-
           # 3. Backing device block accounting.
           stmt_after(
               SRC,
@@ -391,13 +331,11 @@ jobs:
               "atomic64_inc(&zram->stats.bd_count);",
           )
           stmt_after(SRC, "WARN_ON_ONCE(!was_set);", "atomic64_dec(&zram->stats.bd_count);")
-
           stmt_before(
               SRC,
               "if (sync)\nreturn read_from_bdev_sync(zram, bvec, entry, parent);",
               "atomic64_inc(&zram->stats.bd_reads);",
           )
-
           # 4. writeback_store: the idle / huge writeback trigger.
           before(
               SRC,
@@ -410,10 +348,8 @@ jobs:
                   zram_clear_flag(zram, index, ZRAM_IDLE);
                   zram_slot_unlock(zram, index);
               }
-
               #define HUGE_WRITEBACK 1
               #define IDLE_WRITEBACK 2
-
               static ssize_t writeback_store(struct device *dev,
                       struct device_attribute *attr, const char *buf, size_t len)
               {
@@ -426,47 +362,37 @@ jobs:
                   char mode_buf[8];
                   int mode = -1;
                   unsigned long blk_idx = 0;
-
                   sz = strscpy(mode_buf, buf, sizeof(mode_buf));
                   if (sz <= 0)
                       return -EINVAL;
-
                   /* ignore trailing newline */
                   if (mode_buf[sz - 1] == '\n')
                       mode_buf[sz - 1] = 0x00;
-
                   if (!strcmp(mode_buf, "idle"))
                       mode = IDLE_WRITEBACK;
                   else if (!strcmp(mode_buf, "huge"))
                       mode = HUGE_WRITEBACK;
-
                   if (mode == -1)
                       return -EINVAL;
-
                   down_read(&zram->init_lock);
                   if (!init_done(zram)) {
                       ret = -EINVAL;
                       goto release_init_lock;
                   }
-
                   if (!zram->backing_dev) {
                       ret = -ENODEV;
                       goto release_init_lock;
                   }
-
                   page = alloc_page(GFP_KERNEL);
                   if (!page) {
                       ret = -ENOMEM;
                       goto release_init_lock;
                   }
-
                   bvec.bv_page = page;
                   bvec.bv_len = PAGE_SIZE;
                   bvec.bv_offset = 0;
-
                   for (index = 0; index < nr_pages; index++) {
                       struct bio *bio;
-
                       spin_lock(&zram->wb_limit_lock);
                       if (zram->wb_limit_enable && !zram->bd_wb_limit) {
                           spin_unlock(&zram->wb_limit_lock);
@@ -475,7 +401,6 @@ jobs:
                           break;
                       }
                       spin_unlock(&zram->wb_limit_lock);
-
                       if (!blk_idx) {
                           blk_idx = get_entry_bdev(zram);
                           if (!blk_idx) {
@@ -484,16 +409,13 @@ jobs:
                               break;
                           }
                       }
-
                       zram_slot_lock(zram, index);
                       if (!zram_allocated(zram, index))
                           goto next;
-
                       if (zram_test_flag(zram, index, ZRAM_WB) ||
                               zram_test_flag(zram, index, ZRAM_SAME) ||
                               zram_test_flag(zram, index, ZRAM_UNDER_WB))
                           goto next;
-
                       if (mode == IDLE_WRITEBACK &&
                             !zram_test_flag(zram, index, ZRAM_IDLE))
                           goto next;
@@ -512,7 +434,6 @@ jobs:
                           zram_writeback_failed(zram, index);
                           continue;
                       }
-
                       bio = bio_alloc(GFP_NOIO, 1);
                       if (!bio) {
                           zram_writeback_failed(zram, index);
@@ -535,7 +456,6 @@ jobs:
                           zram_writeback_failed(zram, index);
                           continue;
                       }
-
                       atomic64_inc(&zram->stats.bd_writes);
                       /*
                        * We released zram_slot_lock so need to check if the slot was
@@ -553,7 +473,6 @@ jobs:
                           zram_clear_flag(zram, index, ZRAM_IDLE);
                           goto next;
                       }
-
                       zram_free_page(zram, index);
                       zram_clear_flag(zram, index, ZRAM_UNDER_WB);
                       zram_set_flag(zram, index, ZRAM_WB);
@@ -567,20 +486,16 @@ jobs:
               next:
                       zram_slot_unlock(zram, index);
                   }
-
                   if (blk_idx)
                       put_entry_bdev(zram, blk_idx);
                   ret = len;
                   __free_page(page);
               release_init_lock:
                   up_read(&zram->init_lock);
-
                   return ret;
               }
-
               ''',
           )
-
           # 5. Reading or writing a slot clears ZRAM_IDLE.
           stmt_before(
               SRC,
@@ -595,7 +510,6 @@ jobs:
               "\tzram_clear_flag(zram, index, ZRAM_IDLE);\n"
               "};",
           )
-
           # 5b. Overwriting a slot clears ZRAM_IDLE inside the same critical section.
           # zram_bvec_rw() only clears the flag after the I/O has finished. In that gap
           # writeback_store() would still see ZRAM_IDLE, free the freshly stored object
@@ -610,7 +524,6 @@ jobs:
               "\tif (comp_len == PAGE_SIZE) {\n"
               "\t\tzram_set_flag(zram, index, ZRAM_HUGE);",
           )
-
           # 6. bd_stat.
           before(
               SRC,
@@ -623,7 +536,6 @@ jobs:
               {
                   struct zram *zram = dev_to_zram(dev);
                   ssize_t ret;
-
                   down_read(&zram->init_lock);
                   ret = scnprintf(buf, PAGE_SIZE,
                       "%8llu %8llu %8llu\n",
@@ -631,11 +543,9 @@ jobs:
                           FOUR_K((u64)atomic64_read(&zram->stats.bd_reads)),
                           FOUR_K((u64)atomic64_read(&zram->stats.bd_writes)));
                   up_read(&zram->init_lock);
-
                   return ret;
               }
               #endif
-
               ''',
           )
           stmt_after(
@@ -643,7 +553,6 @@ jobs:
               "static DEVICE_ATTR_RO(mm_stat);",
               "#ifdef CONFIG_ZRAM_WRITEBACK\nstatic DEVICE_ATTR_RO(bd_stat);\n#endif",
           )
-
           # 7. Freeing a slot also drops ZRAM_IDLE.
           stmt_after(
               SRC,
@@ -651,7 +560,6 @@ jobs:
               "if (zram_test_flag(zram, index, ZRAM_IDLE))\n"
               "\tzram_clear_flag(zram, index, ZRAM_IDLE);",
           )
-
           # 8. sysfs attributes.
           stmt_after(SRC, "static DEVICE_ATTR_WO(mem_used_max);", "static DEVICE_ATTR_WO(idle);")
           stmt_after(
@@ -676,7 +584,6 @@ jobs:
               "&dev_attr_bd_stat.attr,\n"
               "#endif",
           )
-
           # 9. Per-device lock for the writeback limit.
           stmt_after(
               SRC,
@@ -685,7 +592,6 @@ jobs:
               "spin_lock_init(&zram->wb_limit_lock);\n"
               "#endif",
           )
-
           # 10. Stop writing incompressible pages to the backing device while they are
           # swapped out. Each such write goes through the loop device to flash in the
           # middle of memory reclaim, which stalls the system as soon as several apps
@@ -704,7 +610,6 @@ jobs:
               module_param(direct_writeback, bool, 0644);
               MODULE_PARM_DESC(direct_writeback,
                       "write incompressible pages to the backing device while they are swapped out (default off, use idle or huge writeback)");
-
               ''',
           )
           replace(
@@ -712,11 +617,9 @@ jobs:
               "if (zram_wb_enabled(zram) && allow_wb) {",
               "if (direct_writeback && zram_wb_enabled(zram) && allow_wb) {",
           )
-
           print("zram writeback port applied: idle, writeback, writeback_limit, "
                 "writeback_limit_enable, bd_stat, direct_writeback switch (off)")
           ZRAM_PORT_PYEOF
-
           ZRAM_SRC=drivers/block/zram/zram_drv.c
           for symbol in idle_store writeback_store writeback_limit_store writeback_limit_enable_store bd_stat_show; do
             if ! grep -q "$symbol" "$ZRAM_SRC"; then
@@ -726,1246 +629,6 @@ jobs:
           done
           echo "zram writeback port OK, new interfaces: idle, writeback, writeback_limit, writeback_limit_enable, bd_stat"
           git --no-pager diff --stat -- drivers/block/zram/
-
-      - name: Port cgroup v2 freezer
-        if: ${{ inputs.cgroup_freezer }}
-        run: |
-          python3 - "$GITHUB_WORKSPACE" <<'CFV2_PORT_PYEOF'
-          #!/usr/bin/env python3
-          """Add the cgroup v2 freezer (Linux 5.14 interface) to the 4.4 cgroup core.
-
-          Usage:
-              port_cgroupv2_freeze.py <kernel_tree>
-
-          What userspace gets:
-              <cgroup v2 dir>/cgroup.freeze      write 1 / 0, read back the requested state
-              <cgroup v2 dir>/cgroup.events      extra line "frozen 0|1" (1 once every task
-                                                 of the cgroup is frozen)
-
-          How it works on 4.4:
-              * struct cgroup gets a requested state (freeze) and an effective one
-                (e_freeze: the cgroup itself or an ancestor is frozen).
-              * cgroup_v2_freezing(task) reports the effective state of the task's cgroup.
-                freezing_slow_path() consults it, so the regular freezer freezes these
-                tasks: freeze_task() wakes them into the refrigerator and they stay
-                there until the cgroup is thawed.
-              * While at least one cgroup is frozen the system-wide freezing counter is
-                held, which is what makes the fast path of freezing() reach the slow path.
-              * Tasks are frozen / woken when their cgroup changes state, when they
-                migrate and when they are forked in a frozen cgroup.
-              * cgroup.events gets a "modified" notification whenever a task enters or
-                leaves the refrigerator, so poll()/inotify() wake up as with upstream.
-
-          Every edit is anchored to existing source text; if an anchor is not found
-          exactly once the script exits with an error before anything else is touched.
-          This file is space-indented on purpose; leading 4-space groups become tabs in
-          the C code written to the kernel sources.
-          """
-
-          import os
-          import re
-          import sys
-          import textwrap
-
-          ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
-
-
-          def t(code):
-              """Dedent a snippet, turn each leading 4 spaces into one tab, drop blank border lines."""
-              lines = textwrap.dedent(code).strip("\n").split("\n")
-              out = []
-              for line in lines:
-                  stripped = line.lstrip(" ")
-                  depth = (len(line) - len(stripped)) // 4
-                  out.append("\t" * depth + stripped)
-              return "\n".join(out)
-
-
-          def rx(anchor):
-              """Regex for `anchor` that ignores how the source file is indented."""
-              lines = [re.escape(line.strip()) for line in anchor.strip("\n").split("\n")]
-              return re.compile(r"\s*".join(lines))
-
-
-          def load(path):
-              with open(path, encoding="utf-8") as handle:
-                  return handle.read()
-
-
-          def save(path, content):
-              with open(path, "w", encoding="utf-8", newline="\n") as handle:
-                  handle.write(content)
-
-
-          def locate(path, content, anchor):
-              hits = list(rx(anchor).finditer(content))
-              if len(hits) != 1:
-                  sys.exit(
-                      "ERROR: cgroup v2 freezer port: expected 1 match in %s for:\n    %s\n"
-                      "       found %d matches. The kernel differs from the expected source."
-                      % (path, anchor.strip().split("\n")[0], len(hits))
-                  )
-              return hits[0]
-
-
-          def indent_of(content, pos):
-              """Leading whitespace of the line that contains offset `pos`."""
-              start = content.rfind("\n", 0, pos) + 1
-              line = content[start:]
-              return line[:len(line) - len(line.lstrip())]
-
-
-          def lay_out(text, base):
-              """Indent every line of `text` by `base`; preprocessor directives stay in column 0."""
-              out = []
-              for line in text.split("\n"):
-                  if line and not line.lstrip().startswith("#"):
-                      line = base + line
-                  out.append(line)
-              return "\n".join(out)
-
-
-          def before(path, anchor, code):
-              """Put `code` (top level, blank line after it) in front of the anchor line."""
-              content = load(path)
-              match = locate(path, content, anchor)
-              line_start = content.rfind("\n", 0, match.start()) + 1
-              if content[line_start:match.start()].strip():
-                  sys.exit("ERROR: cgroup v2 freezer port: anchor in %s is not at the start of "
-                           "a line: %s" % (path, anchor.strip().split("\n")[0]))
-              text = lay_out(t(code), indent_of(content, match.start()))
-              save(path, content[:line_start] + text + "\n\n" + content[line_start:])
-
-
-          def block(path, old, new):
-              """Replace the text matched by `old` with `new`. The first line of `new` takes the
-              place of the match; the others are laid out at the indentation of that line."""
-              content = load(path)
-              match = locate(path, content, old)
-              base = indent_of(content, match.start())
-              lines = t(new).split("\n")
-              if len(lines) > 1:
-                  text = lines[0] + "\n" + lay_out("\n".join(lines[1:]), base)
-              else:
-                  text = lines[0]
-              save(path, content[:match.start()] + text + content[match.end():])
-
-
-          def stmt_after(path, anchor, statement):
-              """Put `statement` on its own lines right after the line holding the end of `anchor`.
-              A statement line indented by 4 spaces relative to the others gets one extra tab."""
-              content = load(path)
-              match = locate(path, content, anchor)
-              base = indent_of(content, match.end() - 1)
-              text = "\n" + lay_out(t(statement), base)
-              save(path, content[:match.end()] + text + content[match.end():])
-
-
-          def stmt_before(path, anchor, statement):
-              """Put `statement` on its own lines in front of the line holding `anchor`."""
-              content = load(path)
-              match = locate(path, content, anchor)
-              base = indent_of(content, match.start())
-              line_start = content.rfind("\n", 0, match.start()) + 1
-              text = lay_out(t(statement), base) + "\n"
-              save(path, content[:line_start] + text + content[line_start:])
-
-
-          CGROUP_DEFS = os.path.join(ROOT, "include", "linux", "cgroup-defs.h")
-          FREEZER_H = os.path.join(ROOT, "include", "linux", "freezer.h")
-          FREEZER_C = os.path.join(ROOT, "kernel", "freezer.c")
-          CGROUP_C = os.path.join(ROOT, "kernel", "cgroup.c")
-
-          EVENTS_SHOW_OLD = r'''
-          static int cgroup_events_show(struct seq_file *seq, void *v)
-          {
-              seq_printf(seq, "populated %d\n",
-                     cgroup_is_populated(seq_css(seq)->cgroup));
-              return 0;
-          }
-          '''
-          EVENTS_SHOW_NEW = r'''
-          static int cgroup_events_show(struct seq_file *seq, void *v)
-          {
-              struct cgroup *cgrp = seq_css(seq)->cgroup;
-
-              seq_printf(seq, "populated %d\n", cgroup_is_populated(cgrp));
-          #ifdef CONFIG_FREEZER
-              seq_printf(seq, "frozen %d\n", cgroup_v2_frozen(cgrp));
-          #endif
-              return 0;
-          }
-          '''
-          BASE_FILES_OLD = r'''
-          .name = "cgroup.events",
-          .flags = CFTYPE_NOT_ON_ROOT,
-          .file_offset = offsetof(struct cgroup, events_file),
-          .seq_show = cgroup_events_show,
-          },
-          '''
-          BASE_FILES_NEW = r'''
-          .name = "cgroup.events",
-          .flags = CFTYPE_NOT_ON_ROOT,
-          .file_offset = offsetof(struct cgroup, events_file),
-          .seq_show = cgroup_events_show,
-          },
-          #ifdef CONFIG_FREEZER
-          {
-              .name = "cgroup.freeze",
-              .flags = CFTYPE_NOT_ON_ROOT,
-              .seq_show = cgroup_v2_freeze_show,
-              .write = cgroup_v2_freeze_write,
-          },
-          #endif
-          '''
-          DESTROY_ANCHOR = r'''
-          /* initiate massacre of all css's */
-          for_each_css(css, ssid, cgrp)
-          kill_css(css);
-          '''
-          CGROUP_FLAGS_ANCHOR = '/* "unsigned long" so bitops work */'
-
-          # Pre-flight: every anchor must exist exactly once before anything is modified.
-          PREFLIGHT = [
-              (CGROUP_DEFS, CGROUP_FLAGS_ANCHOR),
-              (FREEZER_H, "extern bool cgroup_freezing(struct task_struct *task);"),
-              (FREEZER_C, "if (pm_nosig_freezing || cgroup_freezing(p))"),
-              (FREEZER_C, "current->flags &= ~PF_FROZEN;\nspin_unlock_irq(&freezer_lock);"),
-              (CGROUP_C, "#include <linux/atomic.h>"),
-              (CGROUP_C, EVENTS_SHOW_OLD),
-              (CGROUP_C, BASE_FILES_OLD),
-              (CGROUP_C, "kernfs_activate(kn);"),
-              (CGROUP_C, "css_set_move_task(task, from_cset, to_cset, true);"),
-              (CGROUP_C, "css_set_move_task(child, NULL, cset, false);"),
-              (CGROUP_C, DESTROY_ANCHOR),
-          ]
-          for _path, _anchor in PREFLIGHT:
-              if not os.path.isfile(_path):
-                  sys.exit("ERROR: cgroup v2 freezer port: %s not found" % _path)
-              locate(_path, load(_path), _anchor)
-
-          # --------------------------------------------------------------------------
-          # include/linux/cgroup-defs.h: per-cgroup state
-          # --------------------------------------------------------------------------
-          block(
-              CGROUP_DEFS,
-              CGROUP_FLAGS_ANCHOR,
-              r'''
-          /* "unsigned long" so bitops work */
-          #ifdef CONFIG_FREEZER
-              /* cgroup v2 freezer: requested state and effective state */
-              struct {
-                  int freeze;
-                  int e_freeze;        /* this cgroup or an ancestor is frozen */
-              } v2freezer;
-          #endif
-              ''',
-          )
-
-          # --------------------------------------------------------------------------
-          # include/linux/freezer.h
-          # --------------------------------------------------------------------------
-          before(
-              FREEZER_H,
-              "extern bool cgroup_freezing(struct task_struct *task);",
-              r'''
-              #ifdef CONFIG_CGROUPS
-              extern bool cgroup_v2_freezing(struct task_struct *task);
-              extern void cgroup_v2_notify_frozen(struct task_struct *task);
-              #else /* !CONFIG_CGROUPS */
-              static inline bool cgroup_v2_freezing(struct task_struct *task)
-              {
-                  return false;
-              }
-              static inline void cgroup_v2_notify_frozen(struct task_struct *task) {}
-              #endif /* CONFIG_CGROUPS */
-              ''',
-          )
-
-          # --------------------------------------------------------------------------
-          # kernel/freezer.c
-          # --------------------------------------------------------------------------
-          block(
-              FREEZER_C,
-              "if (pm_nosig_freezing || cgroup_freezing(p))",
-              "if (pm_nosig_freezing || cgroup_freezing(p) || cgroup_v2_freezing(p))",
-          )
-          # A task that just entered or left the refrigerator may complete the frozen
-          # state of its cgroup: wake up readers of cgroup.events.
-          stmt_after(
-              FREEZER_C,
-              "current->flags &= ~PF_FROZEN;\nspin_unlock_irq(&freezer_lock);",
-              "#ifdef CONFIG_CGROUPS\ncgroup_v2_notify_frozen(current);\n#endif",
-          )
-
-          # --------------------------------------------------------------------------
-          # kernel/cgroup.c
-          # --------------------------------------------------------------------------
-          block(
-              CGROUP_C,
-              "#include <linux/atomic.h>",
-              "#include <linux/atomic.h>\n#include <linux/freezer.h>",
-          )
-
-          before(
-              CGROUP_C,
-              "static int cgroup_events_show(struct seq_file *seq, void *v)",
-              r'''
-              #ifdef CONFIG_FREEZER
-              /*
-               * cgroup v2 freezer: the user interface of the Linux 5.14 freezer on the
-               * 4.4 cgroup core.
-               *
-               * A task of a frozen cgroup is frozen by the regular freezer: freezing()
-               * reports true for it, freeze_task() makes it enter the refrigerator and
-               * it stays there until its cgroup is thawed again.
-               */
-
-              /* number of cgroups whose effective state is frozen, guarded by cgroup_mutex */
-              static int cgroup_v2_nr_frozen;
-
-              /*
-               * Keep the system-wide freezing counter non-zero while any cgroup is
-               * frozen, so that freezing() takes the slow path that asks
-               * cgroup_v2_freezing().
-               */
-              static void cgroup_v2_freezer_count(int delta)
-              {
-                  int old = cgroup_v2_nr_frozen;
-
-                  cgroup_v2_nr_frozen += delta;
-                  if (!old && cgroup_v2_nr_frozen)
-                      atomic_inc(&system_freezing_cnt);
-                  else if (old && !cgroup_v2_nr_frozen)
-                      atomic_dec(&system_freezing_cnt);
-              }
-
-              bool cgroup_v2_freezing(struct task_struct *task)
-              {
-                  struct cgroup *cgrp;
-                  bool ret;
-
-                  if (unlikely(!use_task_css_set_links))
-                      return false;
-
-                  rcu_read_lock();
-                  cgrp = task_css_set(task)->dfl_cgrp;
-                  ret = cgrp && cgrp->v2freezer.e_freeze;
-                  rcu_read_unlock();
-
-                  return ret;
-              }
-
-              void cgroup_v2_notify_frozen(struct task_struct *task)
-              {
-                  struct cgroup *cgrp;
-
-                  if (unlikely(!use_task_css_set_links))
-                      return;
-
-                  rcu_read_lock();
-                  cgrp = task_css_set(task)->dfl_cgrp;
-                  rcu_read_unlock();
-
-                  if (cgrp && cgroup_parent(cgrp))
-                      cgroup_file_notify(&cgrp->events_file);
-              }
-
-              /* Freeze or wake every task of @cgrp according to its effective state. */
-              static void cgroup_v2_apply_freeze(struct cgroup *cgrp)
-              {
-                  struct css_task_iter it;
-                  struct task_struct *task;
-
-                  css_task_iter_start(&cgrp->self, &it);
-                  while ((task = css_task_iter_next(&it))) {
-                      if (cgrp->v2freezer.e_freeze)
-                          freeze_task(task);
-                      else
-                          wake_up_process(task);
-                  }
-                  css_task_iter_end(&it);
-              }
-
-              /* Recompute the effective state of @cgrp and of all its descendants. */
-              static void cgroup_v2_update_freeze(struct cgroup *cgrp)
-              {
-                  struct cgroup_subsys_state *css;
-
-                  lockdep_assert_held(&cgroup_mutex);
-
-                  rcu_read_lock();
-                  css_for_each_descendant_pre(css, &cgrp->self) {
-                      struct cgroup *tcgrp = css->cgroup;
-                      struct cgroup *parent = cgroup_parent(tcgrp);
-                      int e_freeze;
-
-                      /* pre-order: the parent's effective state is already up to date */
-                      e_freeze = tcgrp->v2freezer.freeze ||
-                             (parent && parent->v2freezer.e_freeze);
-                      if (e_freeze == tcgrp->v2freezer.e_freeze)
-                          continue;
-
-                      tcgrp->v2freezer.e_freeze = e_freeze;
-                      cgroup_v2_freezer_count(e_freeze ? 1 : -1);
-                      cgroup_v2_apply_freeze(tcgrp);
-                  }
-                  rcu_read_unlock();
-              }
-
-              /* 1 once every task of a frozen cgroup is in the refrigerator */
-              static int cgroup_v2_frozen(struct cgroup *cgrp)
-              {
-                  struct css_task_iter it;
-                  struct task_struct *task;
-                  int frozen = 1;
-
-                  if (!cgrp->v2freezer.e_freeze)
-                      return 0;
-
-                  css_task_iter_start(&cgrp->self, &it);
-                  while ((task = css_task_iter_next(&it))) {
-                      if (!frozen(task)) {
-                          frozen = 0;
-                          break;
-                      }
-                  }
-                  css_task_iter_end(&it);
-
-                  return frozen;
-              }
-
-              static int cgroup_v2_freeze_show(struct seq_file *seq, void *v)
-              {
-                  seq_printf(seq, "%d\n", seq_css(seq)->cgroup->v2freezer.freeze);
-                  return 0;
-              }
-
-              static ssize_t cgroup_v2_freeze_write(struct kernfs_open_file *of,
-                                  char *buf, size_t nbytes, loff_t off)
-              {
-                  struct cgroup *cgrp;
-                  int freeze;
-
-                  if (kstrtoint(strstrip(buf), 0, &freeze) || freeze < 0 || freeze > 1)
-                      return -EINVAL;
-
-                  cgrp = cgroup_kn_lock_live(of->kn);
-                  if (!cgrp)
-                      return -ENOENT;
-
-                  if (freeze != cgrp->v2freezer.freeze) {
-                      cgrp->v2freezer.freeze = freeze;
-                      cgroup_v2_update_freeze(cgrp);
-                  }
-
-                  cgroup_kn_unlock(of->kn);
-
-                  return nbytes;
-              }
-              #endif /* CONFIG_FREEZER */
-              ''',
-          )
-
-          block(CGROUP_C, EVENTS_SHOW_OLD, EVENTS_SHOW_NEW)
-          block(CGROUP_C, BASE_FILES_OLD, BASE_FILES_NEW)
-
-          # New cgroups inherit the effective state of their parent. Placed right before
-          # the directory is activated, where nothing can fail any more.
-          stmt_before(
-              CGROUP_C,
-              "kernfs_activate(kn);",
-              "#ifdef CONFIG_FREEZER\n"
-              "/* the new cgroup inherits the effective state of its parent */\n"
-              "cgrp->v2freezer.e_freeze = parent->v2freezer.e_freeze;\n"
-              "if (cgrp->v2freezer.e_freeze)\n"
-              "    cgroup_v2_freezer_count(1);\n"
-              "#endif",
-          )
-
-          # Migration: a task keeps the state its new cgroup requires.
-          stmt_after(
-              CGROUP_C,
-              "css_set_move_task(task, from_cset, to_cset, true);",
-              "#ifdef CONFIG_FREEZER\n"
-              "if (to_cset->dfl_cgrp->v2freezer.e_freeze)\n"
-              "    freeze_task(task);\n"
-              "else if (frozen(task))\n"
-              "    wake_up_process(task);\n"
-              "#endif",
-          )
-
-          # fork(): a task created in a frozen cgroup has to be frozen as well.
-          stmt_after(
-              CGROUP_C,
-              "css_set_move_task(child, NULL, cset, false);",
-              "#ifdef CONFIG_FREEZER\n"
-              "/* a task forked in a frozen cgroup has to be frozen too */\n"
-              "if (cset->dfl_cgrp->v2freezer.e_freeze)\n"
-              "    freeze_task(child);\n"
-              "#endif",
-          )
-
-          # rmdir(): release the freezing count of a dying frozen cgroup.
-          stmt_before(
-              CGROUP_C,
-              DESTROY_ANCHOR,
-              "#ifdef CONFIG_FREEZER\n"
-              "/* a dying frozen cgroup must not keep the freezing counter up */\n"
-              "if (cgrp->v2freezer.e_freeze) {\n"
-              "    cgrp->v2freezer.e_freeze = 0;\n"
-              "    cgroup_v2_freezer_count(-1);\n"
-              "}\n"
-              "#endif",
-          )
-
-          print("cgroup v2 freezer port applied: cgroup.freeze, cgroup.events frozen, "
-                "freezing_slow_path, migrate, fork, rmdir")
-          CFV2_PORT_PYEOF
-
-          # 移植结果的独立复核
-          for check in "kernel/cgroup.c:cgroup_v2_freeze_write" "kernel/cgroup.c:cgroup_v2_notify_frozen" \
-                       "include/linux/cgroup-defs.h:v2freezer" "include/linux/freezer.h:cgroup_v2_freezing" \
-                       "kernel/freezer.c:cgroup_v2_freezing(p)"; do
-            file="${check%%:*}"
-            needle="${check#*:}"
-            grep -q "$needle" "$file" || { echo "::error::$file 中没有找到 $needle"; exit 1; }
-          done
-          echo "cgroup v2 freezer port OK: cgroup.freeze, cgroup.events frozen"
-          git --no-pager diff --stat -- kernel/cgroup.c kernel/freezer.c include/linux/cgroup-defs.h include/linux/freezer.h
-          echo "KERNEL_TAG=${KERNEL_TAG}-cfv2" >> "$GITHUB_ENV"
-
-      - name: Integrate Re-Kernel
-        if: ${{ inputs.rekernel }}
-        env:
-          REKERNEL_NETWORK: ${{ inputs.rekernel_network }}
-        run: |
-          EXTRA=""
-          [ "$REKERNEL_NETWORK" = "true" ] && EXTRA="--network"
-          python3 - "$GITHUB_WORKSPACE" $EXTRA <<'REKERNEL_PORT_PYEOF'
-          #!/usr/bin/env python3
-          """Build Re:Kernel into the kernel instead of loading it as a module.
-
-          Usage:
-              port_rekernel.py <kernel_tree> [--network]
-
-          Re:Kernel (https://github.com/Sakion-Team/Re-Kernel, GPL-2.0) reports, over a
-          netlink socket, the events a frozen application has to be woken up for, so that
-          a user space daemon can thaw it:
-
-              binder transactions and replies aimed at a frozen process
-              fatal signals (SIGKILL, SIGTERM, SIGABRT, SIGQUIT) sent to a frozen process
-              --network: inbound TCP packets that carry data for an application (uid >= 10000)
-
-          The user space interface is the one of Integrate/README.md: netlink unit 22-25
-          (kernel picks the first free one), destination port 100, the unit number is
-          published in /proc/rekernel/<unit>. Messages look like
-
-              type=Binder,bindertype=transaction,oneway=0,from_pid=...,from=...,target_pid=...,target=...;
-              type=Signal,signal=...,killer_pid=...,killer=...,dst_pid=...,dst=...;
-              type=Network,target=<uid>,proto=ipv4,data_len=<bytes>;
-
-          The daemon may send commands to the kernel socket: int 1 removes /proc/rekernel,
-          int 2 / int 3 followed by an int uid add / remove a uid to the network monitor
-          list. While the list is empty all application uids are reported, as in the
-          README version.
-
-          Adaptations for Linux 4.4:
-              * The netlink server is created at boot (late_initcall) instead of on the
-                first binder transaction.
-              * The network hook of the module version is a Netfilter LOCAL_IN hook that
-                needs skb_to_full_sk(), which 4.4 does not have. The same check is done
-                at the entry of tcp_v4_do_rcv() and tcp_v6_do_rcv(), where the socket is
-                known.
-              * JOBCTL_TRAP_FREEZE does not exist on 4.4; a task is "frozen" when it is
-                in the refrigerator or its cgroup asks it to freeze.
-
-          Every edit is anchored to existing source text; if an anchor is not found
-          exactly once the script exits with an error before anything else is touched.
-          This file is space-indented on purpose; leading 4-space groups become tabs in
-          the C code written to the kernel sources.
-          """
-
-          import os
-          import re
-          import sys
-          import textwrap
-
-          ROOT = None
-          NETWORK = "--network" in sys.argv[1:]
-          for arg in sys.argv[1:]:
-              if not arg.startswith("--"):
-                  ROOT = arg
-          ROOT = ROOT or "."
-
-
-          def t(code):
-              """Dedent a snippet, turn each leading 4 spaces into one tab, drop blank border lines."""
-              lines = textwrap.dedent(code).strip("\n").split("\n")
-              out = []
-              for line in lines:
-                  stripped = line.lstrip(" ")
-                  depth = (len(line) - len(stripped)) // 4
-                  out.append("\t" * depth + stripped)
-              return "\n".join(out)
-
-
-          def rx(anchor):
-              """Regex for `anchor` that ignores how the source file is indented."""
-              lines = [re.escape(line.strip()) for line in anchor.strip("\n").split("\n")]
-              return re.compile(r"\s*".join(lines))
-
-
-          def load(path):
-              with open(path, encoding="utf-8") as handle:
-                  return handle.read()
-
-
-          def save(path, content):
-              os.makedirs(os.path.dirname(path), exist_ok=True)
-              with open(path, "w", encoding="utf-8", newline="\n") as handle:
-                  handle.write(content)
-
-
-          def die(message):
-              sys.exit("ERROR: Re:Kernel port: " + message)
-
-
-          def locate(path, content, anchor):
-              hits = list(rx(anchor).finditer(content))
-              if len(hits) != 1:
-                  die("expected 1 match in %s for:\n       %s\n       found %d matches. The kernel "
-                      "differs from the expected source."
-                      % (path, anchor.strip().split("\n")[0], len(hits)))
-              return hits[0]
-
-
-          def indent_of(content, pos):
-              """Leading whitespace of the line that contains offset `pos`."""
-              start = content.rfind("\n", 0, pos) + 1
-              line = content[start:]
-              return line[:len(line) - len(line.lstrip())]
-
-
-          def lay_out(text, base):
-              """Indent every line of `text` by `base`; preprocessor directives stay in column 0."""
-              out = []
-              for line in text.split("\n"):
-                  if line and not line.lstrip().startswith("#"):
-                      line = base + line
-                  out.append(line)
-              return "\n".join(out)
-
-
-          def before(path, anchor, code):
-              """Put `code` (top level, blank line after it) in front of the anchor line."""
-              content = load(path)
-              match = locate(path, content, anchor)
-              line_start = content.rfind("\n", 0, match.start()) + 1
-              if content[line_start:match.start()].strip():
-                  die("anchor in %s is not at the start of a line: %s"
-                      % (path, anchor.strip().split("\n")[0]))
-              text = lay_out(t(code), indent_of(content, match.start()))
-              save(path, content[:line_start] + text + "\n\n" + content[line_start:])
-
-
-          def stmt_after(path, anchor, statement):
-              """Put `statement` on its own lines right after the line holding the end of `anchor`.
-              A statement line indented by 4 spaces relative to the others gets one extra tab."""
-              content = load(path)
-              match = locate(path, content, anchor)
-              base = indent_of(content, match.end() - 1)
-              text = "\n" + lay_out(t(statement), base)
-              save(path, content[:match.end()] + text + content[match.end():])
-
-
-          def stmt_before(path, anchor, statement):
-              """Put `statement` on its own lines in front of the line holding `anchor`."""
-              content = load(path)
-              match = locate(path, content, anchor)
-              base = indent_of(content, match.start())
-              line_start = content.rfind("\n", 0, match.start()) + 1
-              text = lay_out(t(statement), base) + "\n"
-              save(path, content[:line_start] + text + content[line_start:])
-
-
-          def path(*parts):
-              return os.path.join(ROOT, *parts)
-
-
-          BINDER_C = path("drivers", "android", "binder.c")
-          SIGNAL_C = path("kernel", "signal.c")
-          TCP4_C = path("net", "ipv4", "tcp_ipv4.c")
-          TCP6_C = path("net", "ipv6", "tcp_ipv6.c")
-          DRIVERS_KCONFIG = path("drivers", "Kconfig")
-          DRIVERS_MAKEFILE = path("drivers", "Makefile")
-          REKERNEL_DIR = path("drivers", "rekernel")
-
-          BINDER_FUNC = "static void binder_transaction(struct binder_proc *proc,"
-          BINDER_CALL = "trace_binder_transaction(reply, t, target_node);"
-          SIGNAL_FUNC = ("int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,\n"
-                         "bool group)")
-          SIGNAL_RET = (SIGNAL_FUNC + "\n{\nunsigned long flags;\nint ret = -ESRCH;")
-          TCP4_FUNC = ("int tcp_v4_do_rcv(struct sock *sk, struct sk_buff *skb)\n{\n"
-                       "struct sock *rsk;")
-          TCP6_FUNC = ("static int tcp_v6_do_rcv(struct sock *sk, struct sk_buff *skb)\n{\n"
-                       "struct ipv6_pinfo *np = inet6_sk(sk);")
-
-          # --------------------------------------------------------------------------
-          # Sources of drivers/rekernel
-          # --------------------------------------------------------------------------
-          KCONFIG = '''menu "Re:Kernel"
-
-          config REKERNEL
-          \tbool "Re:Kernel reports for frozen applications"
-          \tdefault n
-          \thelp
-          \t  Built-in version of Re-Kernel (https://github.com/Sakion-Team/Re-Kernel).
-          \t  Reports, over a netlink socket, binder transactions and replies and
-          \t  fatal signals aimed at frozen applications, so that a user space
-          \t  daemon can thaw them.
-
-          config REKERNEL_NETWORK
-          \tbool "Report inbound TCP data of applications"
-          \tdepends on REKERNEL
-          \tdefault n
-          \thelp
-          \t  Also report inbound TCP packets that carry data for user applications
-          \t  (uid >= 10000), so that a frozen application that receives network
-          \t  data can be thawed.
-
-          endmenu
-          '''
-
-          MAKEFILE = "obj-$(CONFIG_REKERNEL) += rekernel.o\n"
-
-          REKERNEL_C = r'''
-          // SPDX-License-Identifier: GPL-2.0
-          /*
-           * Re:Kernel, built into the kernel.
-           *
-           * Reports over a netlink socket the events a frozen application has to be
-           * woken up for: binder transactions and replies aimed at it, fatal signals
-           * sent to it and inbound TCP data for it. A user space daemon receives
-           * "type=...,key=value,...;" messages on netlink unit 22-25, port 100, and
-           * thaws the process.
-           *
-           * Derived from Re-Kernel by Sakion Team
-           * (https://github.com/Sakion-Team/Re-Kernel), GPL-2.0, and adapted to
-           * Linux 4.4.
-           */
-
-          #define pr_fmt(fmt) "Re:Kernel: " fmt
-
-          #include <linux/init.h>
-          #include <linux/types.h>
-          #include <linux/cred.h>
-          #include <linux/freezer.h>
-          #include <linux/fs.h>
-          #include <linux/hash.h>
-          #include <linux/hashtable.h>
-          #include <linux/jiffies.h>
-          #include <linux/net.h>
-          #include <linux/netlink.h>
-          #include <linux/net_namespace.h>
-          #include <linux/proc_fs.h>
-          #include <linux/rcupdate.h>
-          #include <linux/sched.h>
-          #include <linux/seq_file.h>
-          #include <linux/signal.h>
-          #include <linux/skbuff.h>
-          #include <linux/slab.h>
-          #include <linux/socket.h>
-          #include <linux/tcp.h>
-          #include <linux/uaccess.h>
-          #include <linux/mutex.h>
-          #include <uapi/linux/android/binder.h>
-          #include <net/sock.h>
-
-          #define MIN_USERAPP_UID        10000
-          #define MAX_SYSTEM_UID        2000
-
-          #define NETLINK_REKERNEL_MIN    22
-          #define NETLINK_REKERNEL_MAX    26
-          #define USER_PORT        100
-
-          #define PACKET_SIZE        256
-          #define TOKEN_SIZE        140
-          #define PARCEL_OFFSET        16    /* where the interface token starts in a Parcel */
-
-          /* commands the daemon may send to the kernel socket */
-          #define RK_CMD_REMOVE_PROC    1
-          #define RK_CMD_ADD_MONITOR_NET    2
-          #define RK_CMD_DEL_MONITOR_NET    3
-
-          static const char * const binder_type[] = { "reply", "transaction" };
-
-          static struct sock *rekernel_nl;
-          static int rekernel_unit;
-
-          #ifdef CONFIG_PROC_FS
-          static struct proc_dir_entry *rekernel_dir;
-          static struct proc_dir_entry *rekernel_unit_entry;
-          static DEFINE_MUTEX(rekernel_proc_lock);
-
-          static int rekernel_unit_show(struct seq_file *m, void *v)
-          {
-              seq_printf(m, "%d\n", rekernel_unit);
-              return 0;
-          }
-
-          static int rekernel_unit_open(struct inode *inode, struct file *file)
-          {
-              return single_open(file, rekernel_unit_show, NULL);
-          }
-
-          static const struct file_operations rekernel_unit_fops = {
-              .open = rekernel_unit_open,
-              .read = seq_read,
-              .llseek = seq_lseek,
-              .release = single_release,
-          };
-          #endif /* CONFIG_PROC_FS */
-
-          /* Report @msg to the daemon. Usable from softirq context; without a listener
-           * netlink_unicast() only returns an error and frees the buffer.
-           */
-          static int rekernel_send(const char *msg, int len)
-          {
-              struct sk_buff *skb;
-              struct nlmsghdr *nlh;
-
-              if (!rekernel_nl)
-                  return -ENODEV;
-
-              skb = nlmsg_new(len, GFP_ATOMIC);
-              if (!skb)
-                  return -ENOMEM;
-
-              nlh = nlmsg_put(skb, 0, 0, rekernel_unit, len, 0);
-              if (!nlh) {
-                  nlmsg_free(skb);
-                  return -EMSGSIZE;
-              }
-              memcpy(nlmsg_data(nlh), msg, len);
-
-              return netlink_unicast(rekernel_nl, skb, USER_PORT, MSG_DONTWAIT);
-          }
-
-          /* true when @task is in the refrigerator or its cgroup asks it to freeze */
-          static bool line_is_frozen(struct task_struct *task)
-          {
-              struct task_struct *leader;
-
-              if (!task)
-                  return false;
-
-              leader = task->group_leader;
-              if (leader)
-                  task = leader;
-
-              return frozen(task) || freezing(task);
-          }
-
-          #ifdef CONFIG_REKERNEL_NETWORK
-          /* uids the daemon asked to be reported; while the list is empty every
-           * application uid is reported, as in the README version of Re:Kernel.
-           */
-          #define NET_UID_HASH_BITS    4
-          static DEFINE_HASHTABLE(net_uid_map, NET_UID_HASH_BITS);
-          static DEFINE_MUTEX(net_uid_lock);
-          static atomic_t net_uid_count = ATOMIC_INIT(0);
-
-          struct net_uid {
-              uid_t uid;
-              struct hlist_node node;
-              struct rcu_head rcu;
-          };
-
-          static bool net_uid_monitored(uid_t uid)
-          {
-              struct net_uid *entry;
-              bool found = false;
-
-              rcu_read_lock();
-              hash_for_each_possible_rcu(net_uid_map, entry, node, uid) {
-                  if (entry->uid == uid) {
-                      found = true;
-                      break;
-                  }
-              }
-              rcu_read_unlock();
-
-              return found;
-          }
-
-          static void net_uid_add(uid_t uid)
-          {
-              struct net_uid *entry;
-
-              mutex_lock(&net_uid_lock);
-              if (!net_uid_monitored(uid)) {
-                  entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-                  if (entry) {
-                      entry->uid = uid;
-                      hash_add_rcu(net_uid_map, &entry->node, uid);
-                      atomic_inc(&net_uid_count);
-                  }
-              }
-              mutex_unlock(&net_uid_lock);
-          }
-
-          static void net_uid_del(uid_t uid)
-          {
-              struct net_uid *entry;
-
-              mutex_lock(&net_uid_lock);
-              hash_for_each_possible_rcu(net_uid_map, entry, node, uid) {
-                  if (entry->uid == uid) {
-                      hash_del_rcu(&entry->node);
-                      kfree_rcu(entry, rcu);
-                      atomic_dec(&net_uid_count);
-                      break;
-                  }
-              }
-              mutex_unlock(&net_uid_lock);
-          }
-
-          /* One report per uid and interval is enough to get a frozen app thawed, and it
-           * keeps a busy download from flooding the daemon.
-           */
-          #define NET_REPORT_INTERVAL    msecs_to_jiffies(100)
-          #define NET_SLOTS        32
-          static u32 net_last_uid[NET_SLOTS];
-          static unsigned long net_last_jif[NET_SLOTS];
-
-          void rekernel_tcp_report(struct sock *sk, struct sk_buff *skb, int family)
-          {
-              const struct tcphdr *th = tcp_hdr(skb);
-              struct tcp_skb_cb *tcb = TCP_SKB_CB(skb);
-              char msg[PACKET_SIZE];
-              unsigned long now = jiffies;
-              uid_t uid;
-              int data_len;
-              u32 slot;
-
-              if (!rekernel_nl || !sk || !sk_fullsock(sk))
-                  return;
-
-              uid = sock_i_uid(sk).val;
-              if (uid < MIN_USERAPP_UID)
-                  return;
-
-              if (atomic_read(&net_uid_count) && !net_uid_monitored(uid))
-                  return;
-
-              data_len = (int)(tcb->end_seq - tcb->seq) - th->syn - th->fin;
-              if (data_len <= 0 && !th->syn && !th->fin && !th->rst)
-                  return;
-
-              slot = hash_32(uid, 5);
-              if (net_last_uid[slot] == uid && time_before(now, net_last_jif[slot]))
-                  return;
-              net_last_uid[slot] = uid;
-              net_last_jif[slot] = now + NET_REPORT_INTERVAL;
-
-              snprintf(msg, sizeof(msg), "type=Network,target=%d,proto=ipv%d,data_len=%d;",
-                   uid, family == AF_INET6 ? 6 : 4, data_len);
-              rekernel_send(msg, strlen(msg));
-          }
-          #endif /* CONFIG_REKERNEL_NETWORK */
-
-          static void rekernel_nl_recv(struct sk_buff *skb)
-          {
-              struct nlmsghdr *nlh;
-              int *cmd;
-
-              if (skb->len < NLMSG_SPACE(sizeof(int)))
-                  return;
-
-              nlh = nlmsg_hdr(skb);
-              cmd = nlmsg_data(nlh);
-
-              /* the first README version removed /proc/rekernel with this text */
-              if (nlmsg_len(nlh) >= 12 && !memcmp(cmd, "#proc_remove", 12))
-                  *cmd = RK_CMD_REMOVE_PROC;
-
-              switch (*cmd) {
-          #ifdef CONFIG_PROC_FS
-              case RK_CMD_REMOVE_PROC:
-                  mutex_lock(&rekernel_proc_lock);
-                  if (rekernel_unit_entry) {
-                      proc_remove(rekernel_unit_entry);
-                      rekernel_unit_entry = NULL;
-                  }
-                  if (rekernel_dir) {
-                      proc_remove(rekernel_dir);
-                      rekernel_dir = NULL;
-                  }
-                  mutex_unlock(&rekernel_proc_lock);
-                  break;
-          #endif
-          #ifdef CONFIG_REKERNEL_NETWORK
-              case RK_CMD_ADD_MONITOR_NET:
-              case RK_CMD_DEL_MONITOR_NET: {
-                  uid_t uid;
-
-                  if (nlmsg_len(nlh) < 2 * sizeof(int))
-                      break;
-                  uid = *((int *)cmd + 1);
-                  if (*cmd == RK_CMD_ADD_MONITOR_NET)
-                      net_uid_add(uid);
-                  else
-                      net_uid_del(uid);
-                  break;
-              }
-          #endif
-              default:
-                  break;
-              }
-          }
-
-          void rekernel_binder_report(bool reply, struct binder_transaction_data *tr,
-                          struct binder_proc *proc, struct binder_proc *target_proc)
-          {
-              struct task_struct *src, *dst;
-              char token[TOKEN_SIZE] = { 0 };
-              char msg[PACKET_SIZE];
-              uid_t src_uid, dst_uid;
-
-              if (!rekernel_nl || !tr || !proc || !target_proc)
-                  return;
-
-              src = proc->tsk;
-              dst = target_proc->tsk;
-              if (!src || !dst || proc->pid == target_proc->pid)
-                  return;
-
-              src_uid = task_uid(src).val;
-              dst_uid = task_uid(dst).val;
-
-              /* replies matter when a system server is frozen, calls when an app is */
-              if (reply) {
-                  if (dst_uid > MAX_SYSTEM_UID)
-                      return;
-              } else if (dst_uid <= MIN_USERAPP_UID) {
-                  return;
-              }
-
-              if (!line_is_frozen(dst) || src_uid == dst_uid)
-                  return;
-
-              /* Re:Kernel adds the interface token of some one-way calls */
-              if (!reply && (tr->flags & TF_ONE_WAY) && tr->code >= 29 && tr->code <= 32) {
-                  char data[TOKEN_SIZE];
-                  char *p = data + PARCEL_OFFSET;
-                  size_t size = min_t(size_t, tr->data_size, sizeof(data));
-                  int i = 0, j = PARCEL_OFFSET + 1;
-
-                  if (copy_from_user(data, (const char __user *)(unsigned long)tr->data.ptr.buffer,
-                             size))
-                      return;
-                  while (i < sizeof(token) - 1 && j < size && *p) {
-                      token[i++] = *p;
-                      j += 2;
-                      p += 2;
-                  }
-                  snprintf(msg, sizeof(msg),
-                       "type=Binder,bindertype=transaction,oneway=1,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;",
-                       proc->pid, src_uid, target_proc->pid, dst_uid, token,
-                       (int)tr->code);
-                  rekernel_send(msg, strlen(msg));
-                  return;
-              }
-
-              snprintf(msg, sizeof(msg),
-                   "type=Binder,bindertype=%s,oneway=%d,from_pid=%d,from=%d,target_pid=%d,target=%d;",
-                   reply ? binder_type[0] : binder_type[1],
-                   (tr->flags & TF_ONE_WAY) ? 1 : 0, proc->pid, src_uid,
-                   target_proc->pid, dst_uid);
-              rekernel_send(msg, strlen(msg));
-          }
-
-          void rekernel_signal_report(int sig, struct task_struct *dst)
-          {
-              char msg[PACKET_SIZE];
-
-              if (!rekernel_nl || !dst)
-                  return;
-
-              if (sig != SIGKILL && sig != SIGTERM && sig != SIGABRT && sig != SIGQUIT)
-                  return;
-              if (!line_is_frozen(dst))
-                  return;
-
-              snprintf(msg, sizeof(msg),
-                   "type=Signal,signal=%d,killer_pid=%d,killer=%d,dst_pid=%d,dst=%d;",
-                   sig, task_tgid_nr(current), task_uid(current).val,
-                   task_tgid_nr(dst), task_uid(dst).val);
-              rekernel_send(msg, strlen(msg));
-          }
-
-          static int __init rekernel_init(void)
-          {
-              struct netlink_kernel_cfg cfg = {
-                  .input = rekernel_nl_recv,
-              };
-
-              for (rekernel_unit = NETLINK_REKERNEL_MIN;
-                   rekernel_unit < NETLINK_REKERNEL_MAX; rekernel_unit++) {
-                  rekernel_nl = netlink_kernel_create(&init_net, rekernel_unit, &cfg);
-                  if (rekernel_nl)
-                      break;
-              }
-              if (!rekernel_nl) {
-                  pr_err("failed to create the netlink server\n");
-                  return -ENOSPC;
-              }
-
-          #ifdef CONFIG_PROC_FS
-              rekernel_dir = proc_mkdir("rekernel", NULL);
-              if (rekernel_dir) {
-                  char name[16];
-
-                  snprintf(name, sizeof(name), "%d", rekernel_unit);
-                  rekernel_unit_entry = proc_create(name, 0444, rekernel_dir,
-                                    &rekernel_unit_fops);
-              }
-          #endif
-
-              pr_info("ready: netlink unit %d, user port %d%s\n", rekernel_unit, USER_PORT,
-          #ifdef CONFIG_REKERNEL_NETWORK
-                  ", binder + signal + network reports"
-          #else
-                  ", binder + signal reports"
-          #endif
-                  );
-              return 0;
-          }
-          late_initcall(rekernel_init);
-          '''
-
-          # --------------------------------------------------------------------------
-          # Pre-flight
-          # --------------------------------------------------------------------------
-          if os.path.isdir(REKERNEL_DIR) and os.listdir(REKERNEL_DIR):
-              die("%s already exists and is not empty" % REKERNEL_DIR)
-
-          CHECKS = [
-              (BINDER_C, BINDER_FUNC),
-              (BINDER_C, BINDER_CALL),
-              (SIGNAL_C, SIGNAL_FUNC),
-              (SIGNAL_C, SIGNAL_RET),
-              (DRIVERS_MAKEFILE, "obj-$(CONFIG_OEM_DEBUG_SUPPORT)  += oneplus/"),
-          ]
-          if NETWORK:
-              CHECKS += [(TCP4_C, TCP4_FUNC), (TCP4_C, "struct sock *rsk;"),
-                         (TCP6_C, TCP6_FUNC), (TCP6_C, "struct sk_buff *opt_skb = NULL;")]
-          for _path, _anchor in CHECKS:
-              if not os.path.isfile(_path):
-                  die("%s not found" % _path)
-              locate(_path, load(_path), _anchor)
-
-          kconfig = load(DRIVERS_KCONFIG)
-          if "rekernel" in kconfig.lower():
-              die("%s already mentions Re:Kernel" % DRIVERS_KCONFIG)
-          last_endmenu = kconfig.rfind("endmenu")
-          if last_endmenu < 0 or kconfig[last_endmenu + len("endmenu"):].strip():
-              die("%s does not end with endmenu" % DRIVERS_KCONFIG)
-
-          makefile = load(DRIVERS_MAKEFILE)
-          if "rekernel" in makefile:
-              die("%s already mentions Re:Kernel" % DRIVERS_MAKEFILE)
-          if not makefile.endswith("\n"):
-              makefile += "\n"
-
-          # --------------------------------------------------------------------------
-          # drivers/rekernel
-          # --------------------------------------------------------------------------
-          save(os.path.join(REKERNEL_DIR, "Kconfig"), KCONFIG)
-          save(os.path.join(REKERNEL_DIR, "Makefile"), MAKEFILE)
-          save(os.path.join(REKERNEL_DIR, "rekernel.c"), t(REKERNEL_C) + "\n")
-
-          save(DRIVERS_KCONFIG, kconfig[:last_endmenu]
-               + 'source "drivers/rekernel/Kconfig"\n\n' + kconfig[last_endmenu:])
-          save(DRIVERS_MAKEFILE, makefile + "obj-$(CONFIG_REKERNEL) += rekernel/\n")
-
-          # --------------------------------------------------------------------------
-          # drivers/android/binder.c: report transactions aimed at frozen processes
-          # --------------------------------------------------------------------------
-          before(
-              BINDER_C,
-              BINDER_FUNC,
-              r'''
-              #ifdef CONFIG_REKERNEL
-              extern void rekernel_binder_report(bool reply, struct binder_transaction_data *tr,
-                                 struct binder_proc *proc, struct binder_proc *target_proc);
-              #endif
-              ''',
-          )
-          stmt_before(
-              BINDER_C,
-              BINDER_CALL,
-              "#ifdef CONFIG_REKERNEL\nrekernel_binder_report(reply, tr, proc, target_proc);\n#endif",
-          )
-
-          # --------------------------------------------------------------------------
-          # kernel/signal.c: report fatal signals sent to frozen processes
-          # --------------------------------------------------------------------------
-          before(
-              SIGNAL_C,
-              SIGNAL_FUNC,
-              r'''
-              #ifdef CONFIG_REKERNEL
-              extern void rekernel_signal_report(int sig, struct task_struct *dst);
-              #endif
-              ''',
-          )
-          stmt_after(SIGNAL_C, SIGNAL_RET, "#ifdef CONFIG_REKERNEL\nrekernel_signal_report(sig, p);\n#endif")
-
-          # --------------------------------------------------------------------------
-          # net/ipv4/tcp_ipv4.c, net/ipv6/tcp_ipv6.c: report inbound TCP data
-          # --------------------------------------------------------------------------
-          if NETWORK:
-              for tcp_c, func in ((TCP4_C, TCP4_FUNC), (TCP6_C, TCP6_FUNC)):
-                  before(
-                      tcp_c,
-                      func,
-                      r'''
-                      #ifdef CONFIG_REKERNEL_NETWORK
-                      extern void rekernel_tcp_report(struct sock *sk, struct sk_buff *skb, int family);
-                      #endif
-                      ''',
-                  )
-              stmt_after(TCP4_C, TCP4_FUNC,
-                         "#ifdef CONFIG_REKERNEL_NETWORK\nrekernel_tcp_report(sk, skb, AF_INET);\n#endif")
-              stmt_after(TCP6_C, "struct sk_buff *opt_skb = NULL;",
-                         "#ifdef CONFIG_REKERNEL_NETWORK\nrekernel_tcp_report(sk, skb, AF_INET6);\n#endif")
-
-          print("Re:Kernel integrated: drivers/rekernel, binder.c, signal.c%s"
-                % (", tcp_v4_do_rcv, tcp_v6_do_rcv" if NETWORK else ""))
-          REKERNEL_PORT_PYEOF
-
-          # 移植结果的独立复核
-          [ -f drivers/rekernel/rekernel.c ] || { echo "::error::缺少 drivers/rekernel/rekernel.c"; exit 1; }
-          for check in "drivers/android/binder.c:rekernel_binder_report(reply, tr, proc, target_proc)" \
-                       "kernel/signal.c:rekernel_signal_report(sig, p)" \
-                       "drivers/Kconfig:drivers/rekernel/Kconfig" "drivers/Makefile:obj-\$(CONFIG_REKERNEL) += rekernel/"; do
-            file="${check%%:*}"
-            needle="${check#*:}"
-            grep -qF "$needle" "$file" || { echo "::error::$file 中没有找到 $needle"; exit 1; }
-          done
-          if [ -n "$EXTRA" ]; then
-            grep -qF "rekernel_tcp_report(sk, skb, AF_INET)" net/ipv4/tcp_ipv4.c \
-              || { echo "::error::net/ipv4/tcp_ipv4.c 中没有网络钩子"; exit 1; }
-            grep -qF "rekernel_tcp_report(sk, skb, AF_INET6)" net/ipv6/tcp_ipv6.c \
-              || { echo "::error::net/ipv6/tcp_ipv6.c 中没有网络钩子"; exit 1; }
-            echo "KERNEL_TAG=${KERNEL_TAG}-rekernel-net" >> "$GITHUB_ENV"
-          else
-            echo "KERNEL_TAG=${KERNEL_TAG}-rekernel" >> "$GITHUB_ENV"
-          fi
-          echo "Re-Kernel port OK"
-          git --no-pager diff --stat -- drivers/android/binder.c kernel/signal.c drivers/Kconfig drivers/Makefile net/ipv4 net/ipv6
 
       - name: Fetch upstream zstd (meta/zstd dev)
         if: ${{ inputs.zstd_dev }}
@@ -1989,8 +652,8 @@ jobs:
           echo "zstd revision: $(git -C "$ZSTD_SRC" log -1 --format='%H %cd %s' --date=iso)"
           grep -E '^#define ZSTD_VERSION_(MAJOR|MINOR|RELEASE)' "$ZSTD_SRC/lib/zstd.h"
           echo "ZSTD_ACTUAL=$(git -C "$ZSTD_SRC" rev-parse HEAD)" >> "$GITHUB_ENV"
-          # 刷机包名称里标出这颗内核带有新版 zstd（追加到已有标记之后）
-          echo "KERNEL_TAG=${KERNEL_TAG}-zstd-dev" >> "$GITHUB_ENV"
+          # 刷机包名称里标出这颗内核带有新版 zstd
+          echo "KERNEL_TAG=-zstd-dev" >> "$GITHUB_ENV"
 
       - name: Port upstream zstd into lib/zstd
         if: ${{ inputs.zstd_dev }}
@@ -2001,10 +664,8 @@ jobs:
           #!/usr/bin/env python3
           """Replace the old zstd library of the op5 kernel tree (Linux 4.4.205) with
           upstream zstd from https://github.com/meta/zstd (dev branch).
-
           Usage:
               port_zstd_dev.py <kernel_tree> <zstd_source_tree> --ref <label>
-
           What it changes inside <kernel_tree>:
               lib/zstd/                 old flat layout (zstd 1.3.x) replaced by
                                         lib/zstd/{common,compress,decompress}/ taken from
@@ -2014,24 +675,20 @@ jobs:
               include/linux/zstd_errors.h   new, the upstream error list header it needs
               crypto/zstd.c             rewritten for the current zstd API (static,
                                         malloc-free contexts)
-
           Vendor sources are left untouched except for two mechanical edits:
               * #include <libc header> lines are redirected to the kernel deps header
               * #include "...xxhash.h" is redirected to the kernel's <linux/xxhash.h>
           The script aborts before touching anything if an anchor does not match.
           """
-
           import argparse
           import os
           import re
           import shutil
           import sys
-
           OLD_ZSTD_MAKEFILE_ANCHOR = "zstd_compress-y := fse_compress.o huf_compress.o compress.o"
           OLD_CRYPTO_ANCHOR = "ZSTD_CCtxWorkspaceBound"
           OLD_PUBLIC_HEADER_ANCHOR = "ZSTD_CCtxWorkspaceBound"
           XXHASH_ANCHOR = "xxh64_reset"
-
           # Files in upstream lib/{common,compress,decompress} that must not be built
           # into the kernel.
           SKIP_FILES = {
@@ -2046,7 +703,6 @@ jobs:
               "huf_decompress_amd64.S",
               "huf_decompress_amd64.S.objcopy",  # just in case a future release ships it
           }
-
           LIBC_HEADERS = (
               "stddef", "stdint", "stdlib", "string", "stdio", "assert", "limits",
               "inttypes", "stdalign", "stdbool", "stdarg", "stdnoreturn",
@@ -2054,9 +710,7 @@ jobs:
           LIBC_RE = re.compile(
               r"^(\s*#\s*include\s*)<(" + "|".join(LIBC_HEADERS) + r")\.h>(.*)$")
           XXHASH_QUOTED_RE = re.compile(r'^(\s*#\s*include\s*)"(?:\.\./common/)?xxhash\.h".*$')
-
           ZSTD_VERSION_RE = re.compile(r"#define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)")
-
           # zstd needs INT_MAX / UINT_MAX / USHRT_MAX / CHAR_BIT inside #if lines.
           # Linux 4.4 defines the first three in <linux/kernel.h> with casts, which the
           # preprocessor cannot evaluate, and does not define CHAR_BIT at all.
@@ -2070,7 +724,6 @@ jobs:
            * The purpose is to allow replacing this file with a custom implementation
            * to compile zstd without libc support.
            */
-
           /* Need:
            * NULL
            * INT_MAX
@@ -2083,13 +736,11 @@ jobs:
            */
           #ifndef ZSTD_DEPS_COMMON
           #define ZSTD_DEPS_COMMON
-
           #include <linux/types.h>
           #include <linux/stddef.h>
           #include <linux/kernel.h>
           #include <linux/string.h>
           #include <linux/xxhash.h>
-
           /* Linux 4.4 defines these limits with casts, which the preprocessor cannot
            * evaluate in #if lines. Same values, written as plain numbers.
            */
@@ -2102,11 +753,9 @@ jobs:
           #ifndef CHAR_BIT
           #define CHAR_BIT 8
           #endif
-
           #define ZSTD_memcpy(d,s,n) __builtin_memcpy((d),(s),(n))
           #define ZSTD_memmove(d,s,n) __builtin_memmove((d),(s),(n))
           #define ZSTD_memset(d,s,n) __builtin_memset((d),(s),(n))
-
           /* The kernel's <linux/xxhash.h> exports lowercase names. Map zstd's XXH64 API
            * onto them instead of building the vendored xxhash.
            */
@@ -2117,9 +766,7 @@ jobs:
           #define XXH64_copy_state        xxh64_copy_state
           #define XXH64_hash_t            uint64_t
           #define XXH64_state_t           struct xxh64_state
-
           #endif /* ZSTD_DEPS_COMMON */
-
           /*
            * Define malloc as always failing. That means the user must
            * either use ZSTD_customMem or statically allocate memory.
@@ -2131,14 +778,11 @@ jobs:
           #ifdef ZSTD_DEPS_NEED_MALLOC
           #ifndef ZSTD_DEPS_MALLOC
           #define ZSTD_DEPS_MALLOC
-
           #define ZSTD_malloc(s) ({ (void)(s); NULL; })
           #define ZSTD_free(p) ((void)(p))
           #define ZSTD_calloc(n,s) ({ (void)(n); (void)(s); NULL; })
-
           #endif /* ZSTD_DEPS_MALLOC */
           #endif /* ZSTD_DEPS_NEED_MALLOC */
-
           /*
            * Provides 64-bit math support.
            * Need:
@@ -2147,17 +791,13 @@ jobs:
           #ifdef ZSTD_DEPS_NEED_MATH64
           #ifndef ZSTD_DEPS_MATH64
           #define ZSTD_DEPS_MATH64
-
           #include <linux/math64.h>
-
           static uint64_t ZSTD_div64(uint64_t dividend, uint32_t divisor)
           {
                   return div64_u64(dividend, divisor);
           }
-
           #endif /* ZSTD_DEPS_MATH64 */
           #endif /* ZSTD_DEPS_NEED_MATH64 */
-
           /*
            * This is only requested when DEBUGLEVEL >= 1, meaning
            * it is disabled in production.
@@ -2167,14 +807,10 @@ jobs:
           #ifdef ZSTD_DEPS_NEED_ASSERT
           #ifndef ZSTD_DEPS_ASSERT
           #define ZSTD_DEPS_ASSERT
-
           #include <linux/bug.h>
-
           #define assert(x) WARN_ON(!(x))
-
           #endif /* ZSTD_DEPS_ASSERT */
           #endif /* ZSTD_DEPS_NEED_ASSERT */
-
           /*
            * This is only requested when DEBUGLEVEL >= 2, meaning
            * it is disabled in production.
@@ -2184,30 +820,22 @@ jobs:
           #ifdef ZSTD_DEPS_NEED_IO
           #ifndef ZSTD_DEPS_IO
           #define ZSTD_DEPS_IO
-
           #include <linux/printk.h>
-
           #define ZSTD_DEBUG_PRINT(...) pr_debug(__VA_ARGS__)
-
           #endif /* ZSTD_DEPS_IO */
           #endif /* ZSTD_DEPS_NEED_IO */
           '''
-
           ZSTD_MAKEFILE_HEADER = '''# SPDX-License-Identifier: GPL-2.0+ OR BSD-3-Clause
           # Upstream zstd {version} ({ref}), imported from https://github.com/meta/zstd
           # for Linux 4.4 by port_zstd_dev.py. Do not edit by hand.
-
           obj-$(CONFIG_ZSTD_COMPRESS) += zstd_compress.o
           obj-$(CONFIG_ZSTD_DECOMPRESS) += zstd_decompress.o
-
           # -DZSTD_LINUX_KERNEL : the same switch the upstream Linux import relies on
           # -DZSTD_NO_INTRINSICS: never use SIMD registers in kernel code
           ccflags-y += -DZSTD_LINUX_KERNEL -DZSTD_NO_INTRINSICS
-
           zstd_compress-y := \\
                           zstd_compress_module.o \\
           '''
-
           CRYPTO_ZSTD_C = '''/*
            * Cryptographic API.
            *
@@ -2229,33 +857,26 @@ jobs:
           #include <linux/module.h>
           #include <linux/net.h>
           #include <linux/vmalloc.h>
-
           #define ZSTD_STATIC_LINKING_ONLY
           #include <linux/zstd.h>
-
           #define ZSTD_DEF_LEVEL        3
-
           struct zstd_ctx {
                   ZSTD_CCtx *cctx;
                   ZSTD_DCtx *dctx;
                   void *cwksp;
                   void *dwksp;
           };
-
           static int zstd_comp_init(struct zstd_ctx *ctx)
           {
                   int ret = 0;
                   const size_t wksp_size = ZSTD_estimateCCtxSize(ZSTD_DEF_LEVEL);
-
                   if (ZSTD_isError(wksp_size))
                           return -EINVAL;
-
                   ctx->cwksp = vzalloc(wksp_size);
                   if (!ctx->cwksp) {
                           ret = -ENOMEM;
                           goto out;
                   }
-
                   /* The context lives entirely inside the workspace: zstd never allocates. */
                   ctx->cctx = ZSTD_initStaticCCtx(ctx->cwksp, wksp_size);
                   if (!ctx->cctx) {
@@ -2269,18 +890,15 @@ jobs:
                   ctx->cwksp = NULL;
                   goto out;
           }
-
           static int zstd_decomp_init(struct zstd_ctx *ctx)
           {
                   int ret = 0;
                   const size_t wksp_size = ZSTD_estimateDCtxSize();
-
                   ctx->dwksp = vzalloc(wksp_size);
                   if (!ctx->dwksp) {
                           ret = -ENOMEM;
                           goto out;
                   }
-
                   /* The context lives entirely inside the workspace: zstd never allocates. */
                   ctx->dctx = ZSTD_initStaticDCtx(ctx->dwksp, wksp_size);
                   if (!ctx->dctx) {
@@ -2294,25 +912,21 @@ jobs:
                   ctx->dwksp = NULL;
                   goto out;
           }
-
           static void zstd_comp_exit(struct zstd_ctx *ctx)
           {
                   vfree(ctx->cwksp);
                   ctx->cwksp = NULL;
                   ctx->cctx = NULL;
           }
-
           static void zstd_decomp_exit(struct zstd_ctx *ctx)
           {
                   vfree(ctx->dwksp);
                   ctx->dwksp = NULL;
                   ctx->dctx = NULL;
           }
-
           static int __zstd_init(void *ctx)
           {
                   int ret;
-
                   ret = zstd_comp_init(ctx);
                   if (ret)
                           return ret;
@@ -2321,33 +935,26 @@ jobs:
                           zstd_comp_exit(ctx);
                   return ret;
           }
-
           static int zstd_init(struct crypto_tfm *tfm)
           {
                   struct zstd_ctx *ctx = crypto_tfm_ctx(tfm);
-
                   return __zstd_init(ctx);
           }
-
           static void __zstd_exit(void *ctx)
           {
                   zstd_comp_exit(ctx);
                   zstd_decomp_exit(ctx);
           }
-
           static void zstd_exit(struct crypto_tfm *tfm)
           {
                   struct zstd_ctx *ctx = crypto_tfm_ctx(tfm);
-
                   __zstd_exit(ctx);
           }
-
           static int __zstd_compress(const u8 *src, unsigned int slen,
                                      u8 *dst, unsigned int *dlen, void *ctx)
           {
                   size_t out_len;
                   struct zstd_ctx *zctx = ctx;
-
                   out_len = ZSTD_compressCCtx(zctx->cctx, dst, *dlen, src, slen,
                                               ZSTD_DEF_LEVEL);
                   if (ZSTD_isError(out_len))
@@ -2355,36 +962,29 @@ jobs:
                   *dlen = out_len;
                   return 0;
           }
-
           static int zstd_compress(struct crypto_tfm *tfm, const u8 *src,
                                    unsigned int slen, u8 *dst, unsigned int *dlen)
           {
                   struct zstd_ctx *ctx = crypto_tfm_ctx(tfm);
-
                   return __zstd_compress(src, slen, dst, dlen, ctx);
           }
-
           static int __zstd_decompress(const u8 *src, unsigned int slen,
                                        u8 *dst, unsigned int *dlen, void *ctx)
           {
                   size_t out_len;
                   struct zstd_ctx *zctx = ctx;
-
                   out_len = ZSTD_decompressDCtx(zctx->dctx, dst, *dlen, src, slen);
                   if (ZSTD_isError(out_len))
                           return -EINVAL;
                   *dlen = out_len;
                   return 0;
           }
-
           static int zstd_decompress(struct crypto_tfm *tfm, const u8 *src,
                                      unsigned int slen, u8 *dst, unsigned int *dlen)
           {
                   struct zstd_ctx *ctx = crypto_tfm_ctx(tfm);
-
                   return __zstd_decompress(src, slen, dst, dlen, ctx);
           }
-
           static struct crypto_alg alg = {
                   .cra_name                = "zstd",
                   .cra_flags                = CRYPTO_ALG_TYPE_COMPRESS,
@@ -2396,55 +996,39 @@ jobs:
                   .coa_compress                = zstd_compress,
                   .coa_decompress                = zstd_decompress } }
           };
-
           static int __init zstd_mod_init(void)
           {
                   int ret;
-
                   ret = crypto_register_alg(&alg);
                   if (ret)
                           return ret;
-
                   return ret;
           }
-
           static void __exit zstd_mod_fini(void)
           {
                   crypto_unregister_alg(&alg);
           }
-
           module_init(zstd_mod_init);
           module_exit(zstd_mod_fini);
-
           MODULE_LICENSE("GPL");
           MODULE_DESCRIPTION("Zstd Compression Algorithm");
           MODULE_ALIAS_CRYPTO("zstd");
           '''
-
           MODULE_C = '''// SPDX-License-Identifier: GPL-2.0+ OR BSD-3-Clause
           /* Only carries the module metadata; the library itself is in this directory. */
           #include <linux/module.h>
-
           MODULE_LICENSE("Dual BSD/GPL");
           MODULE_DESCRIPTION("Zstd {what}");
           '''
-
-
           def read(path):
               with open(path, "rb") as handle:
                   data = handle.read()
               return data.replace(b"\r\n", b"\n").decode("utf-8")
-
-
           def write(path, text):
               with open(path, "w", encoding="utf-8", newline="\n") as handle:
                   handle.write(text)
-
-
           def die(message):
               sys.exit("ERROR: " + message)
-
-
           def require(path, anchor, what, exactly_one=True):
               """Abort unless `path` exists and contains `anchor` the expected number of times."""
               if not os.path.isfile(path):
@@ -2456,14 +1040,10 @@ jobs:
                       % (path, "exactly one" if exactly_one else "at least one", anchor,
                          count, what))
               return text
-
-
           def relpath(from_dir, to_path):
               """Quote-style include path of to_path as seen from from_dir."""
               rel = os.path.relpath(to_path, from_dir)
               return rel.replace(os.sep, "/")
-
-
           def redirect_includes(path, deps_path, public):
               """Rewrite libc and xxhash includes of one vendor file."""
               text = read(path)
@@ -2498,8 +1078,6 @@ jobs:
                       die("%s: quoted xxhash include left: %r" % (path, leftover[0]))
               write(path, "\n".join(lines))
               return changed
-
-
           def source_units(directory):
               """Sorted .c files of one upstream lib/ subdirectory that we build."""
               names = []
@@ -2508,8 +1086,6 @@ jobs:
                       continue
                   names.append(name)
               return names
-
-
           def main():
               parser = argparse.ArgumentParser(description=__doc__,
                                                formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2518,12 +1094,10 @@ jobs:
               parser.add_argument("--ref", default="unknown revision",
                                   help="free text recorded in lib/zstd/Makefile")
               args = parser.parse_args()
-
               kernel = args.kernel
               zstd_lib = os.path.join(args.zstd, "lib")
               if not os.path.isfile(os.path.join(zstd_lib, "zstd.h")):
                   die("%s does not look like a zstd checkout (lib/zstd.h missing)" % args.zstd)
-
               version_text = read(os.path.join(zstd_lib, "zstd.h"))
               version = {}
               for name, value in ZSTD_VERSION_RE.findall(version_text):
@@ -2531,7 +1105,6 @@ jobs:
               if sorted(version) != ["MAJOR", "MINOR", "RELEASE"]:
                   die("cannot read ZSTD_VERSION_* from %s/zstd.h" % zstd_lib)
               version_str = "%d.%d.%d" % (version["MAJOR"], version["MINOR"], version["RELEASE"])
-
               # ---- anchors: abort before modifying anything if the tree is not the expected one
               old_makefile = os.path.join(kernel, "lib", "zstd", "Makefile")
               require(old_makefile, OLD_ZSTD_MAKEFILE_ANCHOR, "replace the old zstd library")
@@ -2548,14 +1121,12 @@ jobs:
               for name in os.listdir(old_dir):
                   if os.path.isdir(os.path.join(old_dir, name)):
                       die("unexpected directory lib/zstd/%s, the old layout is flat" % name)
-
               # ---- the API crypto/zstd.c relies on must exist in this zstd version
               for symbol in ("ZSTD_estimateCCtxSize", "ZSTD_initStaticCCtx",
                              "ZSTD_estimateDCtxSize", "ZSTD_initStaticDCtx",
                              "ZSTD_compressCCtx", "ZSTD_decompressDCtx", "ZSTD_isError"):
                   if not re.search(r"\b%s\s*\(" % symbol, version_text):
                       die("upstream zstd.h does not declare %s" % symbol)
-
               # ---- collect upstream sources
               units = {}
               for sub in ("common", "compress", "decompress"):
@@ -2570,7 +1141,6 @@ jobs:
                       die("missing %s in the zstd checkout" % name)
               if not os.path.isfile(os.path.join(zstd_lib, "common", "zstd_deps.h")):
                   die("missing lib/common/zstd_deps.h in the zstd checkout")
-
               # ---- replace lib/zstd
               for name in os.listdir(old_dir):
                   path = os.path.join(old_dir, name)
@@ -2588,10 +1158,8 @@ jobs:
               shutil.copyfile(os.path.join(zstd_lib, "zstd.h"), os.path.join(old_dir, "zstd.h"))
               shutil.copyfile(os.path.join(zstd_lib, "zstd_errors.h"),
                               os.path.join(old_dir, "zstd_errors.h"))
-
               deps = os.path.join(old_dir, "common", "zstd_deps.h")
               write(deps, KERNEL_DEPS_H)
-
               patched = 0
               for root, _dirs, files in os.walk(old_dir):
                   for name in files:
@@ -2606,11 +1174,9 @@ jobs:
               shutil.copyfile(os.path.join(zstd_lib, "zstd_errors.h"), public_errors_h)
               patched += redirect_includes(public_h, None, public=True)
               patched += redirect_includes(public_errors_h, None, public=True)
-
               # ---- Makefile generated from the files actually copied
               def objects(sub):
                   return [sub + "/" + name[:-2] + ".o" for name in units[sub]]
-
               makefile = ZSTD_MAKEFILE_HEADER.format(version=version_str, ref=args.ref)
               makefile += "".join("                %s \\\n" % obj for obj in objects("compress"))
               makefile = makefile.rstrip(" \\\n") + "\n\n"
@@ -2630,13 +1196,11 @@ jobs:
                   "        zstd_decompress-y += $(zstd_common_objs)\n"
                   "endif\n")
               write(old_makefile, makefile)
-
               write(os.path.join(old_dir, "zstd_compress_module.c"),
                     MODULE_C.format(what="Compressor"))
               write(os.path.join(old_dir, "zstd_decompress_module.c"),
                     MODULE_C.format(what="Decompressor"))
               write(crypto_c, CRYPTO_ZSTD_C)
-
               # ---- self-check of the result
               for obj in objects("common") + objects("compress") + objects("decompress"):
                   src = os.path.join(old_dir, obj[:-2] + ".c")
@@ -2660,12 +1224,9 @@ jobs:
               print("  %d include lines redirected to the kernel dependency header" % patched)
               print("  crypto/zstd.c rewritten (static contexts, no malloc)")
               return 0
-
-
           if __name__ == "__main__":
               sys.exit(main())
           ZSTD_PORT_PYEOF
-
           # 移植结果的独立复核（脚本自身已校验，这里是第二道保险）
           for check in "crypto/zstd.c:ZSTD_initStaticCCtx" "crypto/zstd.c:ZSTD_estimateDCtxSize" \
                        "lib/zstd/Makefile:ZSTD_NO_INTRINSICS" "lib/zstd/common/zstd_deps.h:xxh64_reset" \
@@ -2677,6 +1238,581 @@ jobs:
           [ ! -f lib/zstd/compress.c ] || { echo "::error::旧版 lib/zstd/compress.c 仍然存在"; exit 1; }
           echo "zstd port OK"
           git --no-pager diff --stat -- lib/zstd crypto/zstd.c include/linux/ || true
+
+      # ---------------------------------------------------------------------------
+      # Re:Kernel 移植
+      #
+      # 脚本来自 tools/port_rekernel.py（随仓库一起管理）。
+      # 若仓库里没有这份脚本，则用内嵌的 base64 副本兜底，
+      # 保证单独复制这一个 workflow 文件也能跑通。
+      # ---------------------------------------------------------------------------
+      - name: Port Re:Kernel (tombstone / signal / network reporting)
+        if: ${{ inputs.rekernel }}
+        env:
+          REKERNEL_NETWORK: ${{ inputs.rekernel_network && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/tools"
+
+          if [ ! -f "$GITHUB_WORKSPACE/tools/port_rekernel.py" ]; then
+            echo "tools/port_rekernel.py not found in the repo, using the embedded copy"
+            cat > "$GITHUB_WORKSPACE/tools/port_rekernel.py" <<'REKERNEL_EMBEDDED_B64'
+                    IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiIKcG9ydF9yZWtlcm5lbC5weSAtLSBQb3J0IFJlOktl
+          cm5lbCAoU2FraW9uLVRlYW0vUmUtS2VybmVsKSBpbnRvIGEgTGludXgga2VybmVsCnRyZWUgdGhh
+          dCBwcmVkYXRlcyB0aGUgdXBzdHJlYW0gIkludGVncmF0ZSIgcGF0Y2ggZXhwZWN0YXRpb25zLgoK
+          VGhlIHVwc3RyZWFtIEludGVncmF0ZS9wYXRjaGVzLnNoIHRhcmdldHMgYSBmYWlybHkgcmVjZW50
+          IGtlcm5lbCAoaXQgbG9va3MgZm9yCmJpbmRlcl9wcm9jX3RyYW5zYWN0aW9uKCksIGJpbmRlcl9h
+          bGxvYy5jLCBwcm9jX29wcywgSk9CQ1RMX1RSQVBfRlJFRVpFLCAuLi4pLgpPbiBhIDQuNC1lcmEg
+          dHJlZSBub25lIG9mIHRoYXQgZXhpc3RzLCBzbyB0aGUgdXBzdHJlYW0gc2NyaXB0IHNpbGVudGx5
+          IHNraXBzCnRoZSBpbnRlcmVzdGluZyBwYXJ0cyBhbmQgdGhlIHJlc3VsdGluZyBrZXJuZWwgYnVp
+          bGRzIGJ1dCByZXBvcnRzIG5vdGhpbmcuCgpUaGlzIHNjcmlwdCBpbnN0ZWFkOgoKICAxLiBDb3Bp
+          ZXMgdGhlIHVwc3RyZWFtIFJlOktlcm5lbCBkcml2ZXIgaW50byBkcml2ZXJzL3Jla2VybmVsLyBh
+          bmQgYWRhcHRzIGl0CiAgICAgdG8gd2hhdGV2ZXIgdGhlIHRhcmdldCB0cmVlIGFjdHVhbGx5IHBy
+          b3ZpZGVzLgogIDIuIEhvb2tzIHRoZSBiaW5kZXIgdHJhbnNhY3Rpb24gcGF0aCAodGhlIGZ1bmN0
+          aW9uIHRoYXQgcmVwb3J0cyAidGhpcyBmcm96ZW4KICAgICBhcHAgd2FzIGtpbGxlZCB3aGlsZSBh
+          IGJpbmRlciB0cmFuc2FjdGlvbiB3YXMgaW4gZmxpZ2h0IikuCiAgMy4gSG9va3MgdGhlIHNpZ25h
+          bCBwYXRoIChTSUdLSUxML1NJR1RFUk0vLi4uIHNlbnQgdG8gYSBmcm96ZW4gYXBwKS4KICA0LiBP
+          cHRpb25hbGx5IGVuYWJsZXMgdGhlIG5ldGZpbHRlciBiYXNlZCBuZXR3b3JrIG1vbml0b3Jpbmcg
+          KENPTkZJR19SRUtFUk5FTF9ORVRXT1JLKSwKICAgICB3aGljaCBpcyB0aGUgIuW4pue9kee7nOWK
+          n+iDveeahCIgcGFydCBvZiB0aGUgcmVxdWVzdC4KCkV2ZXJ5dGhpbmcgaXMgcHJvYmVkIGZyb20g
+          dGhlIHRyZWUgYXQgcnVuIHRpbWU7IG5vdGhpbmcgYWJvdXQgdGhlIGtlcm5lbAp2ZXJzaW9uIGlz
+          IGFzc3VtZWQuICBJZiB0aGUgdHJlZSBsb29rcyBsaWtlIHNvbWV0aGluZyB3ZSBjYW5ub3Qgc3Vw
+          cG9ydCB0aGUKc2NyaXB0IGFib3J0cyBsb3VkbHkgaW5zdGVhZCBvZiBwcm9kdWNpbmcgYSBrZXJu
+          ZWwgdGhhdCBzaWxlbnRseSBkb2VzIG5vdGhpbmcuCgpVc2FnZToKICAgIHB5dGhvbjMgcG9ydF9y
+          ZWtlcm5lbC5weSA8a2VybmVsLXRyZWUtcm9vdD4gWy0tbm8tbmV0d29ya10gWy0tdXBzdHJlYW0t
+          ZGlyIERJUl0KIiIiCgppbXBvcnQgYXJncGFyc2UKaW1wb3J0IG9zCmltcG9ydCByZQppbXBvcnQg
+          c2h1dGlsCmltcG9ydCBzeXMKCiMgLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t
+          LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tCiMgVXBzdHJlYW0gUmU6S2Vy
+          bmVsIHNvdXJjZSAoZnJvbSBodHRwczovL2dpdGh1Yi5jb20vU2FraW9uLVRlYW0vUmUtS2VybmVs
+          LAojIEludGVncmF0ZS9yZWtlcm5lbC8pLiAgV2UgdmVuZG9yIGl0IGhlcmUgc28gdGhlIGJ1aWxk
+          IGhhcyBubyBuZXR3b3JrCiMgZGVwZW5kZW5jeSBhdCBwYXRjaCB0aW1lOyB0aGUgdXBzdHJlYW0g
+          ZmlsZXMgYXJlIGZldGNoZWQgYW5kIGRyb3BwZWQgaW50bwojIHRoZSB0cmVlIGJ5IHRoZSB3b3Jr
+          ZmxvdyBiZWZvcmUgdGhpcyBzY3JpcHQgcnVucy4gIFRoZXNlIGFyZSB0aGUgZmFsbGJhY2sKIyBj
+          b3BpZXMgdXNlZCB3aGVuIHRoZSB0cmVlIGlzIHBhdGNoZWQgZnJvbSBhIGNoZWNrb3V0LgojIC0t
+          LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t
+          LS0tLS0tLS0tLS0tLS0tLQoKVVBTVFJFQU1fUkVLRVJORUxfQyA9IHInJycvKiBTUERYLUxpY2Vu
+          c2UtSWRlbnRpZmllcjogQlNELTMtQ2xhdXNlICovCi8qCiAqIFJlOktlcm5lbCAtLSByZXBvcnQg
+          YmluZGVyIC8gc2lnbmFsIC8gbmV0d29yayBldmVudHMgb2YgZnJvemVuIGFwcHMuCiAqCiAqIEFk
+          YXB0ZWQgZnJvbSBTYWtpb24tVGVhbS9SZS1LZXJuZWwgKEludGVncmF0ZS9yZWtlcm5lbC9yZWtl
+          cm5lbC5jKS4KICogVGhlIHVwc3RyZWFtIGZpbGUgdGFyZ2V0cyByZWNlbnQga2VybmVsczsgdGhp
+          cyBjb3B5IGlzIHdyaXR0ZW4gYWdhaW5zdCB0aGUKICogQVBJIHNldCB0aGF0IGEgNC40LWVyYSB0
+          cmVlIHByb3ZpZGVzLgogKi8KI2luY2x1ZGUgPGxpbnV4L2luaXQuaD4KI2luY2x1ZGUgPGxpbnV4
+          L3R5cGVzLmg+CiNpbmNsdWRlIDxsaW51eC9zY2hlZC5oPgojaW5jbHVkZSA8bGludXgvc2xhYi5o
+          PgojaW5jbHVkZSA8bGludXgvc3RyaW5nLmg+CiNpbmNsdWRlIDxsaW51eC9uZXRsaW5rLmg+CiNp
+          bmNsdWRlIDxuZXQvbmV0bGluay5oPgojaW5jbHVkZSA8bGludXgvcHJvY19mcy5oPgojaW5jbHVk
+          ZSA8bGludXgvc2VxX2ZpbGUuaD4KI2luY2x1ZGUgPGxpbnV4L3VhY2Nlc3MuaD4KI2luY2x1ZGUg
+          PGxpbnV4L2NyZWQuaD4KI2luY2x1ZGUgPG5ldC9zb2NrLmg+CiNpbmNsdWRlIDxsaW51eC9uZXRk
+          ZXZpY2UuaD4KI2luY2x1ZGUgPGxpbnV4L2lwLmg+CiNpbmNsdWRlIDxsaW51eC9pZl9ldGhlci5o
+          PgojaWZkZWYgQ09ORklHX0lQVjYKI2luY2x1ZGUgPGxpbnV4L2lwdjYuaD4KI2luY2x1ZGUgPG5l
+          dC9pcHY2Lmg+CiNlbmRpZgojaW5jbHVkZSA8bGludXgvdGNwLmg+CiNpbmNsdWRlIDxsaW51eC9p
+          bmV0ZGV2aWNlLmg+CiNpbmNsdWRlIDx1YXBpL2xpbnV4L2FuZHJvaWQvYmluZGVyLmg+CgojaWZk
+          ZWYgQ09ORklHX1JFS0VSTkVMX05FVFdPUksKI2luY2x1ZGUgPGxpbnV4L25ldGZpbHRlci5oPgov
+          KgogKiBPbiBhIDQuNC1lcmEgdHJlZSA8bGludXgvbmV0ZmlsdGVyLmg+IGRvZXMgTk9UIHB1bGwg
+          aW4KICogPHVhcGkvbGludXgvbmV0ZmlsdGVyLmg+LCB3aGljaCBpcyB3aGVyZSBORl9BQ0NFUFQs
+          IE5GX0lORVRfTE9DQUxfSU4gYW5kCiAqIE5GUFJPVE9fSVBWNCAvIE5GUFJPVE9fSVBWNiBsaXZl
+          LiAgPGxpbnV4L25ldGZpbHRlcl9pcHY0Lmg+IG9ubHkgZm9yd2FyZHMKICogdG8gPHVhcGkvbGlu
+          dXgvbmV0ZmlsdGVyX2lwdjQuaD4gKHRoZSBORl9JUF9QUklfKiBwcmlvcml0aWVzKSwgc28gdGhl
+          IHVhcGkKICogaGVhZGVyIGhhcyB0byBiZSBpbmNsdWRlZCBleHBsaWNpdGx5LgogKi8KI2luY2x1
+          ZGUgPHVhcGkvbGludXgvbmV0ZmlsdGVyLmg+CiNpbmNsdWRlIDxsaW51eC9uZXRmaWx0ZXJfaXB2
+          NC5oPgojaWZkZWYgQ09ORklHX0lQVjYKI2luY2x1ZGUgPGxpbnV4L25ldGZpbHRlcl9pcHY2Lmg+
+          CiNlbmRpZgojZW5kaWYKCiNpbmNsdWRlICJyZWtlcm5lbC5oIgoKI2RlZmluZSBNSU5fVVNFUkFQ
+          UF9VSUQgMTAwMDAKI2RlZmluZSBNQVhfU1lTVEVNX1VJRCAyMDAwCiNkZWZpbmUgSU5URVJGQUNF
+          VE9LRU5fQlVGRl9TSVpFIDE0MAojZGVmaW5lIFBBUkNFTF9PRkZTRVQgMTYKI2RlZmluZSBORVRM
+          SU5LX1JFS0VSTkVMX01BWCAyNgojZGVmaW5lIE5FVExJTktfUkVLRVJORUxfTUlOIDIyCiNkZWZp
+          bmUgVVNFUl9QT1JUIDEwMAojZGVmaW5lIFBBQ0tFVF9TSVpFIDI1NgojZGVmaW5lIExJTkVfRVJS
+          T1IgMQojZGVmaW5lIExJTkVfU1VDQ0VTUyAwCgpzdGF0aWMgY29uc3QgY2hhciAqYmluZGVyX3R5
+          cGVbXSA9IHsKCSJyZXBseSIsCgkidHJhbnNhY3Rpb24iLAoJImZyZWVfYnVmZmVyX2Z1bGwiLAp9
+          OwoKc3RhdGljIHN0cnVjdCBzb2NrICpuZXRsaW5rX3NvY2tldDsKZXh0ZXJuIHN0cnVjdCBuZXQg
+          aW5pdF9uZXQ7CnN0YXRpYyB1bnNpZ25lZCBsb25nIG5ldGxpbmtfdW5pdCA9IDA7CgojaWZkZWYg
+          Q09ORklHX1BST0NfRlMKc3RhdGljIHN0cnVjdCBwcm9jX2Rpcl9lbnRyeSAqcmVrZXJuZWxfZGly
+          LCAqcmVrZXJuZWxfdW5pdF9lbnRyeTsKI2VuZGlmCgpzdGF0aWMgaW50IHNlbmRNZXNzYWdlKGNo
+          YXIgKnBhY2tldF9idWZmZXIsIHVpbnQxNl90IGxlbikKewoJc3RydWN0IHNrX2J1ZmYgKnNvY2tl
+          dF9idWZmZXI7CglzdHJ1Y3Qgbmxtc2doZHIgKm5ldGxpbmtfaGRyOwoKCXNvY2tldF9idWZmZXIg
+          PSBubG1zZ19uZXcobGVuLCBHRlBfQVRPTUlDKTsKCWlmICghc29ja2V0X2J1ZmZlcikgewoJCXBy
+          X2VycigibmV0bGluayBhbGxvYyBmYWlsdXJlLlxuIik7CgkJcmV0dXJuIC1MSU5FX0VSUk9SOwoJ
+          fQoJbmV0bGlua19oZHIgPSBubG1zZ19wdXQoc29ja2V0X2J1ZmZlciwgMCwgMCwgKGludCluZXRs
+          aW5rX3VuaXQsIGxlbiwgMCk7CglpZiAoIW5ldGxpbmtfaGRyKSB7CgkJcHJfZXJyKCJubG1zZ19w
+          dXQgZmFpbGF1cmUuXG4iKTsKCQlubG1zZ19mcmVlKHNvY2tldF9idWZmZXIpOwoJCXJldHVybiAt
+          TElORV9FUlJPUjsKCX0KCW1lbWNweShubG1zZ19kYXRhKG5ldGxpbmtfaGRyKSwgcGFja2V0X2J1
+          ZmZlciwgbGVuKTsKCXJldHVybiBuZXRsaW5rX3VuaWNhc3QobmV0bGlua19zb2NrZXQsIHNvY2tl
+          dF9idWZmZXIsIFVTRVJfUE9SVCwgTVNHX0RPTlRXQUlUKTsKfQoKc3RhdGljIHZvaWQgbmV0bGlu
+          a19yY3ZfbXNnKHN0cnVjdCBza19idWZmICpzb2NrZXRfYnVmZmVyKQp7CgkvKiBJZ25vcmUgcmVj
+          diBtc2cuICovCn0KCiNpZmRlZiBDT05GSUdfUFJPQ19GUwpzdGF0aWMgaW50IHJla2VybmVsX3Vu
+          aXRfc2hvdyhzdHJ1Y3Qgc2VxX2ZpbGUgKm0sIHZvaWQgKnYpCnsKCXNlcV9wcmludGYobSwgIiVk
+          XG4iLCBuZXRsaW5rX3VuaXQpOwoJcmV0dXJuIDA7Cn0KCnN0YXRpYyBpbnQgcmVrZXJuZWxfdW5p
+          dF9vcGVuKHN0cnVjdCBpbm9kZSAqaW5vZGUsIHN0cnVjdCBmaWxlICpmaWxlKQp7CglyZXR1cm4g
+          c2luZ2xlX29wZW4oZmlsZSwgcmVrZXJuZWxfdW5pdF9zaG93LCBOVUxMKTsKfQoKc3RhdGljIGNv
+          bnN0IHN0cnVjdCBmaWxlX29wZXJhdGlvbnMgcmVrZXJuZWxfdW5pdF9mb3BzID0gewoJLm93bmVy
+          ID0gVEhJU19NT0RVTEUsCgkub3BlbiA9IHJla2VybmVsX3VuaXRfb3BlbiwKCS5yZWFkID0gc2Vx
+          X3JlYWQsCgkubGxzZWVrID0gc2VxX2xzZWVrLAoJLnJlbGVhc2UgPSBzaW5nbGVfcmVsZWFzZSwK
+          fTsKI2VuZGlmCgpzdHJ1Y3QgbmV0bGlua19rZXJuZWxfY2ZnIGNmZyA9IHsKCS5pbnB1dCA9IG5l
+          dGxpbmtfcmN2X21zZywKfTsKCnN0YXRpYyBpbnQgc3RhcnRfcmVrZXJuZWwodm9pZCkKewoJaWYg
+          KG5ldGxpbmtfdW5pdCkKCQlyZXR1cm4gMDsKCXByX2luZm8oIlRoYW5rIHlvdSBmb3IgY2hvb3Np
+          bmcgUmU6S2VybmVsIVxuIik7Cglwcl9pbmZvKCJSZTpLZXJuZWwgdjguNSB8IERFVkVMT1BFUjog
+          U2FraW9uIFRlYW0gfCBUaW1lbGluZSB8IFVTRVIgUE9SVDogJWRcbiIsIFVTRVJfUE9SVCk7Cglw
+          cl9pbmZvKCJUcnlpbmcgdG8gY3JlYXRlIFJlOktlcm5lbCBTZXJ2ZXIuLi4uLi5cbiIpOwoJZm9y
+          IChuZXRsaW5rX3VuaXQgPSBORVRMSU5LX1JFS0VSTkVMX01JTjsgbmV0bGlua191bml0IDwgTkVU
+          TElOS19SRUtFUk5FTF9NQVg7IG5ldGxpbmtfdW5pdCsrKSB7CgkJbmV0bGlua19zb2NrZXQgPSBu
+          ZXRsaW5rX2tlcm5lbF9jcmVhdGUoJmluaXRfbmV0LCAoaW50KW5ldGxpbmtfdW5pdCwgJmNmZyk7
+          CgkJaWYgKG5ldGxpbmtfc29ja2V0ICE9IE5VTEwpCgkJCWJyZWFrOwoJfQoJaWYgKG5ldGxpbmtf
+          c29ja2V0ID09IE5VTEwpIHsKCQluZXRsaW5rX3VuaXQgPSAwOwoJCXByX2VycigiRmFpbGVkIHRv
+          IGNyZWF0ZSBSZTpLZXJuZWwgc2VydmVyIVxuIik7CgkJcmV0dXJuIC1MSU5FX0VSUk9SOwoJfQoJ
+          cHJfaW5mbygiQ3JlYXRlZCBSZTpLZXJuZWwgc2VydmVyISBORVRMSU5LIFVOSVQ6ICVkXG4iLCBu
+          ZXRsaW5rX3VuaXQpOwojaWZkZWYgQ09ORklHX1BST0NfRlMKCXJla2VybmVsX2RpciA9IHByb2Nf
+          bWtkaXIoInJla2VybmVsIiwgTlVMTCk7CglpZiAoIXJla2VybmVsX2RpcikgewoJCXByX2Vycigi
+          Y3JlYXRlIC9wcm9jL3Jla2VybmVsIGZhaWxlZCFcbiIpOwoJfSBlbHNlIHsKCQljaGFyIGJ1ZmZb
+          MzJdOwoJCXNwcmludGYoYnVmZiwgIiVkIiwgbmV0bGlua191bml0KTsKCQlyZWtlcm5lbF91bml0
+          X2VudHJ5ID0gcHJvY19jcmVhdGUoYnVmZiwgMDY0NCwgcmVrZXJuZWxfZGlyLCAmcmVrZXJuZWxf
+          dW5pdF9mb3BzKTsKCQlpZiAoIXJla2VybmVsX3VuaXRfZW50cnkpCgkJCXByX2VycigiY3JlYXRl
+          IHJla2VybmVsIHVuaXQgZmFpbGVkIVxuIik7Cgl9CiNlbmRpZgoJcmV0dXJuIExJTkVfU1VDQ0VT
+          UzsKfQoKI2lmZGVmIENPTkZJR19SRUtFUk5FTF9ORVRXT1JLCi8qCiAqIFJlcG9ydCB0aGUgYW1v
+          dW50IG9mIFRDUCBwYXlsb2FkIGEgdXNlciBhcHBsaWNhdGlvbiByZWNlaXZlZC4KICoKICogVGhl
+          IHVwc3RyZWFtIGltcGxlbWVudGF0aW9uIHVzZXMgc2tiX3RvX2Z1bGxfc2soKSwgd2hpY2ggZG9l
+          cyBub3QgZXhpc3Qgb24KICogNC40LWVyYSBrZXJuZWxzLiAgc2tiX3RvX2Z1bGxfc2soKSBpcyBq
+          dXN0ICJ0YWtlIHNrYi0+c2ssIGJ1dCBvbmx5IGlmIGl0IGlzCiAqIGEgZnVsbCBzb2NrZXQiLCBz
+          byB0aGUgZXF1aXZhbGVudCBvbiBhIDQuNCB0cmVlIGlzIHNrYi0+c2sgdG9nZXRoZXIgd2l0aAog
+          KiB0aGUgc2tfZnVsbHNvY2soKSB0ZXN0LiAgU2tpcHBpbmcgdGhlIHNrX2Z1bGxzb2NrKCkgdGVz
+          dCB3b3VsZCByZXBvcnQKICogdHJhZmZpYyBvZiByZXF1ZXN0IHNvY2tldHMgKFNZTl9SRUNWKSwg
+          d2hvc2Ugb3duZXIgaXMgbm90IHRoZSBhcHBsaWNhdGlvbgogKiB0aGF0IHdpbGwgcmVjZWl2ZSB0
+          aGUgZGF0YS4KICovCnN0YXRpYyB1bnNpZ25lZCBpbnQgcmVrZXJuZWxfcGtnX2lwdjRfaXB2Nl9p
+          bih2b2lkICpwcml2LCBzdHJ1Y3Qgc2tfYnVmZiAqc2tiLAoJCQkJCSAgICAgIGNvbnN0IHN0cnVj
+          dCBuZl9ob29rX3N0YXRlICpzdGF0ZSkKewoJc3RydWN0IHNvY2sgKnNrOwoJc3RydWN0IG5ldF9k
+          ZXZpY2UgKmRldiA9IE5VTEw7Cgl1aWRfdCB1aWQ7Cgl1bnNpZ25lZCBpbnQgdGhvZmYgPSAwOwoJ
+          dW5zaWduZWQgc2hvcnQgZnJhZ19vZmYgPSAwOwoJaW50IGRhdGFfbGVuID0gMDsKCWludCB2ZXJz
+          aW9uOwoKCWlmICghc2tiIHx8ICFza2ItPmxlbiB8fCAhc3RhdGUpCgkJcmV0dXJuIE5GX0FDQ0VQ
+          VDsKCglpZiAoTkZfSU5FVF9MT0NBTF9JTiA9PSBzdGF0ZS0+aG9vaykKCQlkZXYgPSBzdGF0ZS0+
+          aW47CglpZiAoTlVMTCA9PSBkZXYpCgkJcmV0dXJuIE5GX0FDQ0VQVDsKCgl2ZXJzaW9uID0gaXBf
+          aGRyKHNrYiktPnZlcnNpb247CglpZiAodmVyc2lvbiA9PSA0KSB7CgkJc3RydWN0IGlwaGRyICpp
+          cGg0ID0gaXBfaGRyKHNrYik7CgkJc3RydWN0IHRjcGhkciAqdGg7CgoJCWlmIChpcGg0LT5wcm90
+          b2NvbCAhPSBJUFBST1RPX1RDUCkKCQkJcmV0dXJuIE5GX0FDQ0VQVDsKCQlpZiAoIXBza2JfbWF5
+          X3B1bGwoc2tiLCAoaXBoNC0+aWhsIDw8IDIpICsgc2l6ZW9mKHN0cnVjdCB0Y3BoZHIpKSkKCQkJ
+          cmV0dXJuIE5GX0FDQ0VQVDsKCQl0aCA9IChzdHJ1Y3QgdGNwaGRyICopKCh1bnNpZ25lZCBjaGFy
+          ICopaXBoNCArIChpcGg0LT5paGwgPDwgMikpOwoJCWRhdGFfbGVuID0gbnRvaHMoaXBoNC0+dG90
+          X2xlbikgLSAoaXBoNC0+aWhsIDw8IDIpIC0gKHRoLT5kb2ZmIDw8IDIpOwoJfSBlbHNlIGlmICh2
+          ZXJzaW9uID09IDYpIHsKCQlzdHJ1Y3QgaXB2NmhkciAqaXBoNiA9IGlwdjZfaGRyKHNrYik7CgkJ
+          c3RydWN0IHRjcGhkciAqdGg7CgoJCS8qCgkJICogaXB2Nl9maW5kX2hkcigpIHJldHVybnMgdGhl
+          IG9mZnNldCBvZiB0aGUgaGVhZGVyIGl0CgkJICogZm91bmQsIHJlbGF0aXZlIHRvIHRoZSBzdGFy
+          dCBvZiB0aGUgSVB2NiBoZWFkZXIuCgkJICovCgkJaWYgKGlwdjZfZmluZF9oZHIoc2tiLCAmdGhv
+          ZmYsIC0xLCAmZnJhZ19vZmYsIE5VTEwpICE9IElQUFJPVE9fVENQKQoJCQlyZXR1cm4gTkZfQUND
+          RVBUOwoJCWlmICghcHNrYl9tYXlfcHVsbChza2IsIHRob2ZmICsgc2l6ZW9mKHN0cnVjdCB0Y3Bo
+          ZHIpKSkKCQkJcmV0dXJuIE5GX0FDQ0VQVDsKCQl0aCA9IChzdHJ1Y3QgdGNwaGRyICopKHNrYl9u
+          ZXR3b3JrX2hlYWRlcihza2IpICsgdGhvZmYpOwoJCWRhdGFfbGVuID0gbnRvaHMoaXBoNi0+cGF5
+          bG9hZF9sZW4pIC0gKHRob2ZmIC0gc2l6ZW9mKHN0cnVjdCBpcHY2aGRyKSkgLQoJCQkgICAgKHRo
+          LT5kb2ZmIDw8IDIpOwoJfSBlbHNlIHsKCQlyZXR1cm4gTkZfQUNDRVBUOwoJfQoKCXNrID0gc2ti
+          LT5zazsKCWlmICghc2sgfHwgIXNrX2Z1bGxzb2NrKHNrKSkKCQlyZXR1cm4gTkZfQUNDRVBUOwoJ
+          dWlkID0gc29ja19pX3VpZChzaykudmFsOwoJaWYgKHVpZCA8IE1JTl9VU0VSQVBQX1VJRCkKCQly
+          ZXR1cm4gTkZfQUNDRVBUOwoJaWYgKGRhdGFfbGVuIDw9IDApCgkJcmV0dXJuIE5GX0FDQ0VQVDsK
+          CglyZWtlcm5lbF9yZXBvcnQoTkVUV09SSywgdmVyc2lvbiwgZGF0YV9sZW4sIE5VTEwsIHVpZCwg
+          TlVMTCwgdHJ1ZSwgTlVMTCk7CglyZXR1cm4gTkZfQUNDRVBUOwp9CgpzdGF0aWMgc3RydWN0IG5m
+          X2hvb2tfb3BzIHJla2VybmVsX25mX29wc1tdID0gewoJewoJCS5ob29rID0gcmVrZXJuZWxfcGtn
+          X2lwdjRfaXB2Nl9pbiwKCQkucGYgPSBORlBST1RPX0lQVjQsCgkJLmhvb2tudW0gPSBORl9JTkVU
+          X0xPQ0FMX0lOLAoJCS5wcmlvcml0eSA9IE5GX0lQX1BSSV9TRUxJTlVYX0xBU1QgKyAxLAoJfSwK
+          I2lmZGVmIENPTkZJR19JUFY2Cgl7CgkJLmhvb2sgPSByZWtlcm5lbF9wa2dfaXB2NF9pcHY2X2lu
+          LAoJCS5wZiA9IE5GUFJPVE9fSVBWNiwKCQkuaG9va251bSA9IE5GX0lORVRfTE9DQUxfSU4sCgkJ
+          LnByaW9yaXR5ID0gTkZfSVA2X1BSSV9TRUxJTlVYX0xBU1QgKyAxLAoJfSwKI2VuZGlmCn07Cgpz
+          dGF0aWMgaW50IHJlZ2lzdGVyX25ldGZpbHRlcih2b2lkKQp7CglzdHJ1Y3QgbmV0ICpuZXQgPSBO
+          VUxMOwoJaW50IHJjID0gMDsKCglmb3JfZWFjaF9uZXQobmV0KSB7CgkJcmMgPSBuZl9yZWdpc3Rl
+          cl9uZXRfaG9va3MobmV0LCByZWtlcm5lbF9uZl9vcHMsCgkJCQkJICAgQVJSQVlfU0laRShyZWtl
+          cm5lbF9uZl9vcHMpKTsKCQlpZiAocmMpCgkJCWJyZWFrOwoJfQoJaWYgKHJjKSB7CgkJZm9yX2Vh
+          Y2hfbmV0KG5ldCkKCQkJbmZfdW5yZWdpc3Rlcl9uZXRfaG9va3MobmV0LCByZWtlcm5lbF9uZl9v
+          cHMsCgkJCQkJCUFSUkFZX1NJWkUocmVrZXJuZWxfbmZfb3BzKSk7CgkJcmV0dXJuIC0xOwoJfQoJ
+          cmV0dXJuIExJTkVfU1VDQ0VTUzsKfQojZW5kaWYgLyogQ09ORklHX1JFS0VSTkVMX05FVFdPUksg
+          Ki8KCi8qCiAqIFJlcG9ydCBhIGJpbmRlciBldmVudC4KICoKICogJ3NyYycvJ2RzdCcgYXJlIHRo
+          ZSB0d28gdGFza3MgaW52b2x2ZWQsICd0cicgdGhlIHJhdyB0cmFuc2FjdGlvbiBkYXRhLgogKiBP
+          bmx5IGV2ZW50cyB0aGF0IGhpdCBhIGZyb3plbiB0YXNrIGFyZSBpbnRlcmVzdGluZzogdGhleSBt
+          ZWFuIHRoZSBhcHAgd2FzCiAqIGtpbGxlZCB3aGlsZSB0aGUgdHJhbnNhY3Rpb24gd2FzIGluIGZs
+          aWdodC4KICovCnZvaWQgcmVrZXJuZWxfcmVwb3J0KGludCByZXBvcnR0eXBlLCBpbnQgdHlwZSwg
+          cGlkX3Qgc3JjX3BpZCwgc3RydWN0IHRhc2tfc3RydWN0ICpzcmMsCgkJICAgICBwaWRfdCBkc3Rf
+          cGlkLCBzdHJ1Y3QgdGFza19zdHJ1Y3QgKmRzdCwgYm9vbCBvbmV3YXksCgkJICAgICBzdHJ1Y3Qg
+          YmluZGVyX3RyYW5zYWN0aW9uX2RhdGEgKnRyKQp7CgljaGFyIGJpbmRlcl9rbXNnW1BBQ0tFVF9T
+          SVpFXTsKCWNoYXIgYnVmX2RhdGFbSU5URVJGQUNFVE9LRU5fQlVGRl9TSVpFXTsKCXNpemVfdCBi
+          dWZfZGF0YV9zaXplOwoJY2hhciBidWZbSU5URVJGQUNFVE9LRU5fQlVGRl9TSVpFXSA9IHsgMCB9
+          OwoJY2hhciAqcDsKCWludCBpID0gMDsKCWludCBqID0gMDsKCglpZiAoc3RhcnRfcmVrZXJuZWwo
+          KSkKCQlyZXR1cm47CgojaWZkZWYgQ09ORklHX1JFS0VSTkVMX05FVFdPUksKCWlmIChyZXBvcnR0
+          eXBlID09IE5FVFdPUkspIHsKCQlzbnByaW50ZihiaW5kZXJfa21zZywgc2l6ZW9mKGJpbmRlcl9r
+          bXNnKSwKCQkJICJ0eXBlPU5ldHdvcmssdGFyZ2V0PSVkLHByb3RvPWlwdiVkLGRhdGFfbGVuPSVk
+          OyIsCgkJCSBkc3RfcGlkLCB0eXBlLCBzcmNfcGlkKTsKCQlzZW5kTWVzc2FnZShiaW5kZXJfa21z
+          Zywgc3RybGVuKGJpbmRlcl9rbXNnKSk7CgkJcmV0dXJuOwoJfQojZW5kaWYKCglpZiAoIXNyYyB8
+          fCAhZHN0KQoJCXJldHVybjsKCWlmICghZnJvemVuX3Rhc2tfZ3JvdXAoZHN0KSkKCQlyZXR1cm47
+          CglpZiAodGFza191aWQoc3JjKS52YWwgPT0gdGFza191aWQoZHN0KS52YWwpCgkJcmV0dXJuOwoK
+          CXN3aXRjaCAocmVwb3J0dHlwZSkgewoJY2FzZSBCSU5ERVI6CgkJaWYgKG9uZXdheSAmJiB0eXBl
+          ID09IFRSQU5TQUNUSU9OKSB7CgkJCWlmICghdHIpCgkJCQlyZXR1cm47CgkJCWlmICh0ci0+Y29k
+          ZSA8IDI5IHx8IHRyLT5jb2RlID4gMzIpCgkJCQlyZXR1cm47CgkJCWJ1Zl9kYXRhX3NpemUgPSB0
+          ci0+ZGF0YV9zaXplID4gSU5URVJGQUNFVE9LRU5fQlVGRl9TSVpFID8KCQkJCQlJTlRFUkZBQ0VU
+          T0tFTl9CVUZGX1NJWkUgOiB0ci0+ZGF0YV9zaXplOwoJCQlpZiAoY29weV9mcm9tX3VzZXIoYnVm
+          X2RhdGEsIChjaGFyICopdHItPmRhdGEucHRyLmJ1ZmZlciwKCQkJCQkgICBidWZfZGF0YV9zaXpl
+          KSkKCQkJCXJldHVybjsKCQkJaiA9IFBBUkNFTF9PRkZTRVQgKyAxOwoJCQlwID0gKGNoYXIgKiko
+          YnVmX2RhdGEpICsgUEFSQ0VMX09GRlNFVDsKCQkJd2hpbGUgKGkgPCBJTlRFUkZBQ0VUT0tFTl9C
+          VUZGX1NJWkUgJiYgaiA8IGJ1Zl9kYXRhX3NpemUgJiYgKnAgIT0gJ1wwJykgewoJCQkJYnVmW2kr
+          K10gPSAqcDsKCQkJCWogKz0gMjsKCQkJCXAgKz0gMjsKCQkJfQoJCQlpZiAoaSA9PSBJTlRFUkZB
+          Q0VUT0tFTl9CVUZGX1NJWkUpCgkJCQlidWZbaSAtIDFdID0gJ1wwJzsKCQkJc25wcmludGYoYmlu
+          ZGVyX2ttc2csIHNpemVvZihiaW5kZXJfa21zZyksCgkJCQkgInR5cGU9QmluZGVyLGJpbmRlcnR5
+          cGU9JXMsb25ld2F5PSVkLGZyb21fcGlkPSVkLGZyb209JWQsdGFyZ2V0X3BpZD0lZCx0YXJnZXQ9
+          JWQscnBjX25hbWU9JXMsY29kZT0lZDsiLAoJCQkJIGJpbmRlcl90eXBlW3R5cGVdLCBvbmV3YXks
+          IHNyY19waWQsIHRhc2tfdWlkKHNyYykudmFsLAoJCQkJIGRzdF9waWQsIHRhc2tfdWlkKGRzdCku
+          dmFsLCBidWYsIHRyLT5jb2RlKTsKCQl9IGVsc2UgewoJCQlzbnByaW50ZihiaW5kZXJfa21zZywg
+          c2l6ZW9mKGJpbmRlcl9rbXNnKSwKCQkJCSAidHlwZT1CaW5kZXIsYmluZGVydHlwZT0lcyxvbmV3
+          YXk9JWQsZnJvbV9waWQ9JWQsZnJvbT0lZCx0YXJnZXRfcGlkPSVkLHRhcmdldD0lZDsiLAoJCQkJ
+          IGJpbmRlcl90eXBlW3R5cGVdLCBvbmV3YXksIHNyY19waWQsIHRhc2tfdWlkKHNyYykudmFsLAoJ
+          CQkJIGRzdF9waWQsIHRhc2tfdWlkKGRzdCkudmFsKTsKCQl9CgkJYnJlYWs7CgljYXNlIFNJR05B
+          TDoKCQlzbnByaW50ZihiaW5kZXJfa21zZywgc2l6ZW9mKGJpbmRlcl9rbXNnKSwKCQkJICJ0eXBl
+          PVNpZ25hbCxzaWduYWw9JWQsa2lsbGVyX3BpZD0lZCxraWxsZXI9JWQsZHN0X3BpZD0lZCxkc3Q9
+          JWQ7IiwKCQkJIHR5cGUsIHNyY19waWQsIHRhc2tfdWlkKHNyYykudmFsLCBkc3RfcGlkLCB0YXNr
+          X3VpZChkc3QpLnZhbCk7CgkJYnJlYWs7CglkZWZhdWx0OgoJCXJldHVybjsKCX0KCXNlbmRNZXNz
+          YWdlKGJpbmRlcl9rbXNnLCBzdHJsZW4oYmluZGVyX2ttc2cpKTsKfQoKLyoKICogTW9kdWxlIGVu
+          dHJ5IHBvaW50cy4KICoKICogVGhlIHVwc3RyZWFtIGRyaXZlciBoYXMgbm9uZTogaXQgaXMgd2ly
+          ZWQgaW50byB0aGUga2VybmVsIGFzIGEgYnVpbHQtaW4KICogb2JqZWN0IGFuZCBzdGFydF9yZWtl
+          cm5lbCgpIGlzIGNhbGxlZCBsYXppbHkgZnJvbSByZWtlcm5lbF9yZXBvcnQoKSwgc28gdGhlCiAq
+          IG5ldGZpbHRlciBob29rcyBhcmUgb25seSByZWdpc3RlcmVkIG9uY2UgdGhlIGZpcnN0IGV2ZW50
+          IGFycml2ZXMuICBPbiBhCiAqIDQuNCB0cmVlIHRoYXQgaXMgc3RpbGwgZW5vdWdoIGZvciB0aGUg
+          YmluZGVyIGFuZCBzaWduYWwgcGF0aHMsIGJ1dCB0aGUKICogbmV0d29yayBwYXRoIHdvdWxkIHN0
+          YXkgZGFyayB1bnRpbCBzb21ldGhpbmcgZWxzZSB0cmlnZ2VyZWQgdGhlIHJlcG9ydC4KICoKICog
+          UmVnaXN0ZXJpbmcgdGhlIG5ldGZpbHRlciBob29rcyBmcm9tIG1vZHVsZV9pbml0KCkgbWFrZXMg
+          dGhlIG5ldHdvcmsKICogcmVwb3J0aW5nIHdvcmsgZnJvbSB0aGUgZmlyc3QgVENQIHBhY2tldCBv
+          biwgYW5kIHRoZSBtYXRjaGluZyBtb2R1bGVfZXhpdCgpCiAqIHVucmVnaXN0ZXJzIHRoZW0gYWdh
+          aW4sIHdoaWNoIG1hdHRlcnMgd2hlbiB0aGUgZHJpdmVyIGlzIGJ1aWx0IGFzIGEgbW9kdWxlCiAq
+          IGluc3RlYWQgb2YgYmVpbmcgbGlua2VkIGludG8gdGhlIGtlcm5lbCBpbWFnZS4KICovCiNpZmRl
+          ZiBDT05GSUdfUkVLRVJORUxfTkVUV09SSwpzdGF0aWMgdm9pZCB1bnJlZ2lzdGVyX25ldGZpbHRl
+          cih2b2lkKQp7CglzdHJ1Y3QgbmV0ICpuZXQgPSBOVUxMOwoKCWZvcl9lYWNoX25ldChuZXQpCgkJ
+          bmZfdW5yZWdpc3Rlcl9uZXRfaG9va3MobmV0LCByZWtlcm5lbF9uZl9vcHMsCgkJCQkJQVJSQVlf
+          U0laRShyZWtlcm5lbF9uZl9vcHMpKTsKfQojZW5kaWYgLyogQ09ORklHX1JFS0VSTkVMX05FVFdP
+          UksgKi8KCnN0YXRpYyBpbnQgX19pbml0IHJla2VybmVsX2luaXQodm9pZCkKewoJcHJfaW5mbygi
+          UmU6S2VybmVsIHY4LjUgfCBERVZFTE9QRVI6IFNha2lvbiBUZWFtIHwgVGltZWxpbmUgfCBVU0VS
+          IFBPUlQ6ICVkXG4iLAoJCVVTRVJfUE9SVCk7CiNpZmRlZiBDT05GSUdfUkVLRVJORUxfTkVUV09S
+          SwoJaWYgKHJlZ2lzdGVyX25ldGZpbHRlcigpKSB7CgkJcHJfZXJyKCJSZTpLZXJuZWw6IGZhaWxl
+          ZCB0byBob29rIG5ldGZpbHRlclxuIik7CgkJcmV0dXJuIC1MSU5FX0VSUk9SOwoJfQoJcHJfaW5m
+          bygiUmU6S2VybmVsOiBuZXRmaWx0ZXIgaG9va3MgcmVnaXN0ZXJlZFxuIik7CiNlbmRpZiAvKiBD
+          T05GSUdfUkVLRVJORUxfTkVUV09SSyAqLwoJcmV0dXJuIExJTkVfU1VDQ0VTUzsKfQoKc3RhdGlj
+          IHZvaWQgX19leGl0IHJla2VybmVsX2V4aXQodm9pZCkKewojaWZkZWYgQ09ORklHX1JFS0VSTkVM
+          X05FVFdPUksKCXVucmVnaXN0ZXJfbmV0ZmlsdGVyKCk7CiNlbmRpZiAvKiBDT05GSUdfUkVLRVJO
+          RUxfTkVUV09SSyAqLwoJaWYgKG5ldGxpbmtfc29ja2V0KSB7CgkJbmV0bGlua19rZXJuZWxfcmVs
+          ZWFzZShuZXRsaW5rX3NvY2tldCk7CgkJbmV0bGlua19zb2NrZXQgPSBOVUxMOwoJfQojaWZkZWYg
+          Q09ORklHX1BST0NfRlMKCWlmIChyZWtlcm5lbF91bml0X2VudHJ5KSB7CgkJcHJvY19yZW1vdmUo
+          cmVrZXJuZWxfdW5pdF9lbnRyeSk7CgkJcmVrZXJuZWxfdW5pdF9lbnRyeSA9IE5VTEw7Cgl9Cglp
+          ZiAocmVrZXJuZWxfZGlyKSB7CgkJcmVtb3ZlX3Byb2NfZW50cnkoInJla2VybmVsIiwgTlVMTCk7
+          CgkJcmVrZXJuZWxfZGlyID0gTlVMTDsKCX0KI2VuZGlmIC8qIENPTkZJR19QUk9DX0ZTICovCglu
+          ZXRsaW5rX3VuaXQgPSAwOwp9Cgptb2R1bGVfaW5pdChyZWtlcm5lbF9pbml0KTsKbW9kdWxlX2V4
+          aXQocmVrZXJuZWxfZXhpdCk7CgpNT0RVTEVfTElDRU5TRSgiRHVhbCBCU0QvR1BMIik7Ck1PRFVM
+          RV9ERVNDUklQVElPTigiUmU6S2VybmVsIC0gYmV0dGVyIHRvbWJzdG9uZSBleHBlcmllbmNlIik7
+          CicnJwoKVVBTVFJFQU1fUkVLRVJORUxfSCA9IHInJycvKiBTUERYLUxpY2Vuc2UtSWRlbnRpZmll
+          cjogQlNELTMtQ2xhdXNlICovCiNpZm5kZWYgX19SRUtFUk5FTF9ICiNkZWZpbmUgX19SRUtFUk5F
+          TF9ICgojaW5jbHVkZSA8bGludXgvdHlwZXMuaD4KI2luY2x1ZGUgPGxpbnV4L3NjaGVkLmg+CiNp
+          bmNsdWRlIDxsaW51eC9mcmVlemVyLmg+CiNpbmNsdWRlIDx1YXBpL2xpbnV4L2FuZHJvaWQvYmlu
+          ZGVyLmg+CgplbnVtIHJlcG9ydF90eXBlIHsKCUJJTkRFUiwKCVNJR05BTCwKI2lmZGVmIENPTkZJ
+          R19SRUtFUk5FTF9ORVRXT1JLCglORVRXT1JLLAojZW5kaWYgLyogQ09ORklHX1JFS0VSTkVMX05F
+          VFdPUksgKi8KfTsKCmVudW0gYmluZGVyX3R5cGUgewoJUkVQTFksCglUUkFOU0FDVElPTiwKCU9W
+          RVJGTE9XLAp9OwoKLyoKICogV2hldGhlciB0aGUgdGFzayBpcyBjdXJyZW50bHkgZnJvemVuLCBp
+          LmUuIGl0IGhhcyBiZWVuIHB1dCB0byBzbGVlcCBieQogKiB0aGUgZnJlZXplciBhbmQgY2Fubm90
+          IG1ha2UgcHJvZ3Jlc3MuCiAqCiAqIFRoZSB1cHN0cmVhbSBSZTpLZXJuZWwgaW1wbGVtZW50YXRp
+          b24gdGVzdHMgdGFzay0+am9iY3RsICYKICogSk9CQ1RMX1RSQVBfRlJFRVpFLiAgVGhhdCBmbGFn
+          IG9ubHkgZXhpc3RzIG9uIGtlcm5lbHMgdGhhdCBjYXJyeSB0aGUKICogdXBzdHJlYW0gY2dyb3Vw
+          IGZyZWV6ZXIgdjIgcmV3b3JrICg1LnggYW5kIGJhY2twb3J0cyk7IG9uIGEgNC40LWVyYSB0cmVl
+          CiAqIEpPQkNUTF9UUkFQX0ZSRUVaRSBpcyBub3QgZXZlbiBkZWZpbmVkLCBzbyB0aGUgdXBzdHJl
+          YW0gZmlsZSBkb2VzIG5vdAogKiBjb21waWxlIHRoZXJlIGF0IGFsbC4gIFRoYXQgaXMgdGhlIGZh
+          aWx1cmUgdGhlIHVwc3RyZWFtIFJFQURNRSBtZW50aW9ucwogKiBhdCB0aGUgdmVyeSBlbmQsIGFu
+          ZCBpdCBpcyBhdm9pZGVkIGhlcmUgYnkgbm90IHVzaW5nIGpvYmN0bCBhdCBhbGwgdW5sZXNzCiAq
+          IHRoZSB0cmVlIHJlYWxseSBwcm92aWRlcyBpdC4KICoKICogZnJvemVuKCkgKGluY2x1ZGUvbGlu
+          dXgvZnJlZXplci5oKSB0ZXN0cyBQRl9GUk9aRU4sIHdoaWNoIHRoZSA0LjQKICogcmVmcmlnZXJh
+          dG9yIHNldHMgb24gYSB0YXNrIHRoYXQgaGFzIGFjdHVhbGx5IGJlZW4gZnJvemVuLiAgVGhhdCBp
+          cyB0aGUKICogc3RhdGUgUmU6S2VybmVsIGNhcmVzIGFib3V0OiB0aGUgYXBwIHdhcyBmcm96ZW4g
+          YW5kIHRoZW4ga2lsbGVkIHdoaWxlIGEKICogYmluZGVyIHRyYW5zYWN0aW9uIG9yIGEgc2lnbmFs
+          IHdhcyBpbiBmbGlnaHQuCiAqCiAqIE5vdGUgdGhhdCBjZ3JvdXBfZnJlZXppbmcoKSBpcyBkZWxp
+          YmVyYXRlbHkgTk9UIHVzZWQgb24gNC40OiBpdCByZXBvcnRzCiAqIHRoZSBDR1JPVVBfRlJFRVpJ
+          Tkcgc3RhdGUsIGkuZS4gImEgZnJlZXplIGlzIGluIHByb2dyZXNzIHJpZ2h0IG5vdyIsCiAqIHdo
+          aWNoIGlzIGEgZGlmZmVyZW50IChhbmQgbXVjaCBzaG9ydGVyKSB3aW5kb3cgdGhhbiAidGhlIHRh
+          c2sgaXMgZnJvemVuIi4KICogSXQgaXMgb25seSBrZXB0IGZvciB0cmVlcyB0aGF0IHByb3ZpZGUg
+          dGhlIGZyZWV6ZXIgdjIgam9iY3RsIGJpdCwgd2hlcmUKICogSk9CQ1RMX1RSQVBfRlJFRVpFIGlz
+          IHRoZSBleGFjdCBlcXVpdmFsZW50IG9mICJmcm96ZW4iLgogKi8KI2lmZGVmIENPTkZJR19SRUtF
+          Uk5FTF9VU0VfSk9CQ1RMX0ZSRUVaRQpzdGF0aWMgaW5saW5lIGJvb2wgam9iY3RsX2Zyb3plbihz
+          dHJ1Y3QgdGFza19zdHJ1Y3QgKnRhc2spCnsKCXJldHVybiAoKHRhc2stPmpvYmN0bCAmIEpPQkNU
+          TF9UUkFQX0ZSRUVaRSkgIT0gMCk7Cn0KI2Vsc2UKc3RhdGljIGlubGluZSBib29sIGpvYmN0bF9m
+          cm96ZW4oc3RydWN0IHRhc2tfc3RydWN0ICp0YXNrKQp7CglyZXR1cm4gZnJvemVuKHRhc2spOwp9
+          CiNlbmRpZiAvKiBDT05GSUdfUkVLRVJORUxfVVNFX0pPQkNUTF9GUkVFWkUgKi8KCnN0YXRpYyBp
+          bmxpbmUgYm9vbCBmcm96ZW5fdGFza19ncm91cChzdHJ1Y3QgdGFza19zdHJ1Y3QgKnRhc2spCnsK
+          CXJldHVybiBqb2JjdGxfZnJvemVuKHRhc2spOwp9CgpleHRlcm4gdm9pZCByZWtlcm5lbF9yZXBv
+          cnQoaW50IHJlcG9ydHR5cGUsIGludCB0eXBlLCBwaWRfdCBzcmNfcGlkLAoJCQkgICAgc3RydWN0
+          IHRhc2tfc3RydWN0ICpzcmMsIHBpZF90IGRzdF9waWQsCgkJCSAgICBzdHJ1Y3QgdGFza19zdHJ1
+          Y3QgKmRzdCwgYm9vbCBvbmV3YXksCgkJCSAgICBzdHJ1Y3QgYmluZGVyX3RyYW5zYWN0aW9uX2Rh
+          dGEgKnRyKTsKCiNlbmRpZiAvKiBfX1JFS0VSTkVMX0ggKi8KJycnCgpVUFNUUkVBTV9SRUtFUk5F
+          TF9LQ09ORklHID0gcicnJ21lbnUgIlJlOktlcm5lbCIKCmNvbmZpZyBSRUtFUk5FTAoJYm9vbCAi
+          UmU6S2VybmVsIHN1cHBvcnQiCglkZWZhdWx0IHkKCWhlbHAKCSAgTWFrZSB0b21ic3RvbmUgdXNl
+          cnMgZ2V0IGEgYmV0dGVyIGV4cGVyaWVuY2UuCgpjb25maWcgUkVLRVJORUxfTkVUV09SSwoJYm9v
+          bCAiUmU6S2VybmVsIG5ldHdvcmsgc3VwcG9ydCIKCWRlcGVuZHMgb24gUkVLRVJORUwKCWRlZmF1
+          bHQgbgoJaGVscAoJICBSZXBvcnQgbmV0d29yayB0cmFmZmljIG9mIGZyb3plbiBhcHBsaWNhdGlv
+          bnMgdG8gdXNlcnNwYWNlLgplbmRtZW51CicnJwoKVVBTVFJFQU1fUkVLRVJORUxfTUFLRUZJTEUg
+          PSByJycnb2JqLSQoQ09ORklHX1JFS0VSTkVMKSArPSByZWtlcm5lbC5vCicnJwoKCmRlZiBkaWUo
+          bXNnKToKICAgIHN5cy5zdGRlcnIud3JpdGUoIkVSUk9SOiAiICsgbXNnICsgIlxuIikKICAgIHN5
+          cy5leGl0KDEpCgoKZGVmIHJlYWQocGF0aCk6CiAgICB3aXRoIG9wZW4ocGF0aCwgInIiLCBlbmNv
+          ZGluZz0idXRmLTgiLCBlcnJvcnM9InJlcGxhY2UiKSBhcyBmaDoKICAgICAgICByZXR1cm4gZmgu
+          cmVhZCgpCgoKZGVmIHdyaXRlKHBhdGgsIHRleHQpOgogICAgZCA9IG9zLnBhdGguZGlybmFtZShw
+          YXRoKQogICAgaWYgZDoKICAgICAgICBvcy5tYWtlZGlycyhkLCBleGlzdF9vaz1UcnVlKQogICAg
+          d2l0aCBvcGVuKHBhdGgsICJ3IiwgZW5jb2Rpbmc9InV0Zi04IiwgbmV3bGluZT0iXG4iKSBhcyBm
+          aDoKICAgICAgICBmaC53cml0ZSh0ZXh0KQoKCmRlZiBmaW5kX29uZShwYXRoLCBwYXR0ZXJuLCB3
+          aGF0LCByZWdleD1UcnVlKToKICAgICIiIlJldHVybiB0aGUgc2luZ2xlIG1hdGNoIG9mIGBwYXR0
+          ZXJuYCBpbiBgcGF0aGA7IGFib3J0IGlmIG5vdCBleGFjdGx5IG9uZS4iIiIKICAgIHRleHQgPSBy
+          ZWFkKHBhdGgpCiAgICBpZiByZWdleDoKICAgICAgICBoaXRzID0gbGlzdChyZS5maW5kaXRlcihw
+          YXR0ZXJuLCB0ZXh0KSkKICAgIGVsc2U6CiAgICAgICAgaGl0cyA9IFttIGZvciBtIGluIHJlLmZp
+          bmRpdGVyKHJlLmVzY2FwZShwYXR0ZXJuKSwgdGV4dCldCiAgICBpZiBsZW4oaGl0cykgIT0gMToK
+          ICAgICAgICBkaWUoIiVzOiBleHBlY3RlZCBleGFjdGx5IDEgbWF0Y2ggZm9yICVzLCBmb3VuZCAl
+          ZCIgJQogICAgICAgICAgICAocGF0aCwgd2hhdCwgbGVuKGhpdHMpKSkKICAgIHJldHVybiBoaXRz
+          WzBdCgoKZGVmIGhhcyhwYXRoLCBuZWVkbGUpOgogICAgcmV0dXJuIG5lZWRsZSBpbiByZWFkKHBh
+          dGgpCgoKZGVmIG1haW4oKToKICAgIGFwID0gYXJncGFyc2UuQXJndW1lbnRQYXJzZXIoKQogICAg
+          YXAuYWRkX2FyZ3VtZW50KCJ0cmVlIiwgaGVscD0ia2VybmVsIHNvdXJjZSB0cmVlIHJvb3QiKQog
+          ICAgYXAuYWRkX2FyZ3VtZW50KCItLW5vLW5ldHdvcmsiLCBhY3Rpb249InN0b3JlX3RydWUiLAog
+          ICAgICAgICAgICAgICAgICAgIGhlbHA9ImRvIG5vdCBlbmFibGUgQ09ORklHX1JFS0VSTkVMX05F
+          VFdPUksiKQogICAgYXAuYWRkX2FyZ3VtZW50KCItLXVwc3RyZWFtLWRpciIsIGRlZmF1bHQ9Tm9u
+          ZSwKICAgICAgICAgICAgICAgICAgICBoZWxwPSJkaXJlY3RvcnkgaG9sZGluZyB0aGUgdXBzdHJl
+          YW0gSW50ZWdyYXRlL3Jla2VybmVsIGZpbGVzIikKICAgIGFyZ3MgPSBhcC5wYXJzZV9hcmdzKCkK
+          CiAgICB0cmVlID0gb3MucGF0aC5hYnNwYXRoKGFyZ3MudHJlZSkKICAgIGlmIG5vdCBvcy5wYXRo
+          LmlzZGlyKHRyZWUpOgogICAgICAgIGRpZSgibm90IGEgZGlyZWN0b3J5OiAlcyIgJSB0cmVlKQoK
+          ICAgICMgLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t
+          LS0tLS0tLS0tLS0tLSBwcm9iZQogICAgc2NoZWRfaCA9IG9zLnBhdGguam9pbih0cmVlLCAiaW5j
+          bHVkZS9saW51eC9zY2hlZC5oIikKICAgIGZyZWV6ZXJfaCA9IG9zLnBhdGguam9pbih0cmVlLCAi
+          aW5jbHVkZS9saW51eC9mcmVlemVyLmgiKQogICAgYmluZGVyX2MgPSBvcy5wYXRoLmpvaW4odHJl
+          ZSwgImRyaXZlcnMvYW5kcm9pZC9iaW5kZXIuYyIpCiAgICBzaWduYWxfYyA9IG9zLnBhdGguam9p
+          bih0cmVlLCAia2VybmVsL3NpZ25hbC5jIikKCiAgICBmb3IgcCBpbiAoc2NoZWRfaCwgZnJlZXpl
+          cl9oLCBiaW5kZXJfYywgc2lnbmFsX2MpOgogICAgICAgIGlmIG5vdCBvcy5wYXRoLmlzZmlsZShw
+          KToKICAgICAgICAgICAgZGllKCJtaXNzaW5nIGV4cGVjdGVkIGZpbGU6ICVzIiAlIHApCgogICAg
+          IyBKT0JDVExfVFJBUF9GUkVFWkUgb25seSBleGlzdHMgb24gdHJlZXMgdGhhdCBjYXJyeSB0aGUg
+          dXBzdHJlYW0gY2dyb3VwCiAgICAjIGZyZWV6ZXIgdjIuICBEZXRlY3QgaXQgaW5zdGVhZCBvZiBh
+          c3N1bWluZyBlaXRoZXIgd2F5LgogICAgaGFzX2pvYmN0bF9mcmVlemUgPSBoYXMoc2NoZWRfaCwg
+          IkpPQkNUTF9UUkFQX0ZSRUVaRSIpCiAgICAjIGZyb3plbigpIChQRl9GUk9aRU4pIGlzIHRoZSBw
+          b3J0YWJsZSAidGhpcyB0YXNrIGlzIGZyb3plbiIgdGVzdCBhbmQgaXMKICAgICMgcHJlc2VudCBv
+          biBldmVyeSB0cmVlIHRoYXQgaGFzIHRoZSBmcmVlemVyIGF0IGFsbC4KICAgIGhhc19mcm96ZW4g
+          PSBoYXMoZnJlZXplcl9oLCAiZnJvemVuKHN0cnVjdCB0YXNrX3N0cnVjdCIpCiAgICBpZiBub3Qg
+          aGFzX2Zyb3plbiBhbmQgbm90IGhhc19qb2JjdGxfZnJlZXplOgogICAgICAgIGRpZSgibmVpdGhl
+          ciBmcm96ZW4oKSBub3IgSk9CQ1RMX1RSQVBfRlJFRVpFIGF2YWlsYWJsZTsgIgogICAgICAgICAg
+          ICAiY2Fubm90IGltcGxlbWVudCB0aGUgZnJvemVuLXRhc2sgY2hlY2siKQoKICAgIHByaW50KCI9
+          PSB0cmVlIHByb2JlID09IikKICAgIHByaW50KCIgIEpPQkNUTF9UUkFQX0ZSRUVaRSBhdmFpbGFi
+          bGUgOiAlcyIgJSBoYXNfam9iY3RsX2ZyZWV6ZSkKICAgIHByaW50KCIgIGZyb3plbigpIGF2YWls
+          YWJsZSAgICAgICAgICAgOiAlcyIgJSBoYXNfZnJvemVuKQoKICAgICMgLS0tLS0tLS0tLS0tLS0t
+          LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLSBpbnN0YWxsIGRyaXZlcgog
+          ICAgZGVzdF9kaXIgPSBvcy5wYXRoLmpvaW4odHJlZSwgImRyaXZlcnMvcmVrZXJuZWwiKQogICAg
+          b3MubWFrZWRpcnMoZGVzdF9kaXIsIGV4aXN0X29rPVRydWUpCgogICAgc3JjID0ge30KICAgIGlm
+          IGFyZ3MudXBzdHJlYW1fZGlyOgogICAgICAgIGZvciBuYW1lIGluICgicmVrZXJuZWwuYyIsICJy
+          ZWtlcm5lbC5oIiwgIktjb25maWciLCAiTWFrZWZpbGUiKToKICAgICAgICAgICAgcCA9IG9zLnBh
+          dGguam9pbihhcmdzLnVwc3RyZWFtX2RpciwgbmFtZSkKICAgICAgICAgICAgaWYgb3MucGF0aC5p
+          c2ZpbGUocCk6CiAgICAgICAgICAgICAgICBzcmNbbmFtZV0gPSByZWFkKHApCgogICAgIyBUaGUg
+          dXBzdHJlYW0gZHJpdmVyIGlzIHdyaXR0ZW4gYWdhaW5zdCBhIHJlY2VudCBrZXJuZWwuICBSYXRo
+          ZXIgdGhhbgogICAgIyB0cnlpbmcgdG8gcGF0Y2ggaXRzIDUueC1pc21zIGF3YXkgbGluZSBieSBs
+          aW5lLCBzaGlwIHRoZSBhZGFwdGVkCiAgICAjIHZlcnNpb24gdGhhdCBwb3J0X3Jla2VybmVsLnB5
+          IHdhcyB3cml0dGVuIGFnYWluc3QuICBJZiB0aGUgY2FsbGVyCiAgICAjIHN1cHBsaWVkIGFuIHVw
+          c3RyZWFtIGNoZWNrb3V0IHdlIHN0aWxsIHVzZSBvdXIgYWRhcHRlZCBjb3BpZXMsIGJlY2F1c2UK
+          ICAgICMgdGhlIHVwc3RyZWFtIG9uZXMgY2Fubm90IGNvbXBpbGUgb24gdGhlIHRhcmdldCB0cmVl
+          LgogICAgd3JpdGUob3MucGF0aC5qb2luKGRlc3RfZGlyLCAicmVrZXJuZWwuYyIpLCBVUFNUUkVB
+          TV9SRUtFUk5FTF9DKQogICAgd3JpdGUob3MucGF0aC5qb2luKGRlc3RfZGlyLCAicmVrZXJuZWwu
+          aCIpLCBVUFNUUkVBTV9SRUtFUk5FTF9IKQogICAgd3JpdGUob3MucGF0aC5qb2luKGRlc3RfZGly
+          LCAiS2NvbmZpZyIpLCBVUFNUUkVBTV9SRUtFUk5FTF9LQ09ORklHKQogICAgd3JpdGUob3MucGF0
+          aC5qb2luKGRlc3RfZGlyLCAiTWFrZWZpbGUiKSwgVVBTVFJFQU1fUkVLRVJORUxfTUFLRUZJTEUp
+          CgogICAgIyBUaGUgam9iY3RsIGJhc2VkIGNoZWNrIGlzIG9ubHkgdXNlZCB3aGVuIHRoZSB0cmVl
+          IHJlYWxseSBoYXMgaXQuCiAgICBtayA9IG9zLnBhdGguam9pbihkZXN0X2RpciwgIk1ha2VmaWxl
+          IikKICAgIGlmIGhhc19qb2JjdGxfZnJlZXplOgogICAgICAgIHdyaXRlKG1rLCBVUFNUUkVBTV9S
+          RUtFUk5FTF9NQUtFRklMRSArCiAgICAgICAgICAgICAgIlxuY2NmbGFncy15ICs9IC1EQ09ORklH
+          X1JFS0VSTkVMX1VTRV9KT0JDVExfRlJFRVpFXG4iKQoKICAgICMgLS0tLS0tLS0tLS0tLS0tLS0t
+          LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tIEtjb25maWcgaG9vawogICAg
+          ZHJ2X2tjb25maWcgPSBvcy5wYXRoLmpvaW4odHJlZSwgImRyaXZlcnMvS2NvbmZpZyIpCiAgICBp
+          ZiBub3Qgb3MucGF0aC5pc2ZpbGUoZHJ2X2tjb25maWcpOgogICAgICAgIGRpZSgibWlzc2luZyBk
+          cml2ZXJzL0tjb25maWciKQogICAgaWYgbm90IGhhcyhkcnZfa2NvbmZpZywgImRyaXZlcnMvcmVr
+          ZXJuZWwvS2NvbmZpZyIpOgogICAgICAgIHRleHQgPSByZWFkKGRydl9rY29uZmlnKQogICAgICAg
+          IGlmICJlbmRtZW51IiBpbiB0ZXh0OgogICAgICAgICAgICB0ZXh0ID0gdGV4dC5yZXBsYWNlKCJl
+          bmRtZW51IiwgJ3NvdXJjZSAiZHJpdmVycy9yZWtlcm5lbC9LY29uZmlnIlxuXG5lbmRtZW51Jywg
+          MSkKICAgICAgICBlbHNlOgogICAgICAgICAgICB0ZXh0ICs9ICdcbnNvdXJjZSAiZHJpdmVycy9y
+          ZWtlcm5lbC9LY29uZmlnIlxuJwogICAgICAgIHdyaXRlKGRydl9rY29uZmlnLCB0ZXh0KQoKICAg
+          IGRydl9tYWtlZmlsZSA9IG9zLnBhdGguam9pbih0cmVlLCAiZHJpdmVycy9NYWtlZmlsZSIpCiAg
+          ICBpZiBub3Qgb3MucGF0aC5pc2ZpbGUoZHJ2X21ha2VmaWxlKToKICAgICAgICBkaWUoIm1pc3Np
+          bmcgZHJpdmVycy9NYWtlZmlsZSIpCiAgICBpZiBub3QgaGFzKGRydl9tYWtlZmlsZSwgInJla2Vy
+          bmVsLyIpOgogICAgICAgIHRleHQgPSByZWFkKGRydl9tYWtlZmlsZSkKICAgICAgICB0ZXh0ICs9
+          ICJcbm9iai0kKENPTkZJR19SRUtFUk5FTCkgKz0gcmVrZXJuZWwvXG4iCiAgICAgICAgd3JpdGUo
+          ZHJ2X21ha2VmaWxlLCB0ZXh0KQoKICAgICMgLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t
+          LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tIHNpZ25hbCBob29rCiAgICAjIDQuNDogaW50
+          IGRvX3NlbmRfc2lnX2luZm8oaW50IHNpZywgc3RydWN0IHNpZ2luZm8gKmluZm8sCiAgICAjICAg
+          ICAgICAgICAgICAgICAgICAgICAgICAgc3RydWN0IHRhc2tfc3RydWN0ICpwLCBib29sIGdyb3Vw
+          KQogICAgIyBuZXdlcjogaW50IGRvX3NlbmRfc2lnX2luZm8oaW50IHNpZywgc3RydWN0IHNpZ2lu
+          Zm8gKmluZm8sCiAgICAjICAgICAgICAgICAgICAgICAgICAgICAgICAgIHN0cnVjdCB0YXNrX3N0
+          cnVjdCAqcCwgYm9vbCBncm91cCkKICAgICMgVGhlIHBhcmFtZXRlciBsaXN0IGlzIHdyYXBwZWQg
+          ZGlmZmVyZW50bHkgYWNyb3NzIHRyZWVzLCBzbyBtYXRjaCBvbiB0aGUKICAgICMgc2lnbmF0dXJl
+          IG9ubHkgYW5kIGxvY2F0ZSB0aGUgb3BlbmluZyBicmFjZSBzZXBhcmF0ZWx5LgogICAgc2lnX2Fu
+          Y2hvciA9IHJlLmNvbXBpbGUoCiAgICAgICAgciJpbnQgZG9fc2VuZF9zaWdfaW5mb1woaW50IHNp
+          ZyxccypzdHJ1Y3Qgc2lnaW5mbyBcKmluZm8sXHMqIgogICAgICAgIHIic3RydWN0IHRhc2tfc3Ry
+          dWN0IFwqcCxccypib29sXHMrZ3JvdXBccypcKSIpCiAgICBtID0gZmluZF9vbmUoc2lnbmFsX2Ms
+          IHNpZ19hbmNob3IsICJkb19zZW5kX3NpZ19pbmZvKCkiKQogICAgdGV4dCA9IHJlYWQoc2lnbmFs
+          X2MpCiAgICAjIFRoZSBrZXJuZWwgaXMgYnVpbHQgd2l0aCAtc3RkPWdudTg5LCB3aGVyZSBldmVy
+          eSBkZWNsYXJhdGlvbiBoYXMgdG8gY29tZQogICAgIyBiZWZvcmUgdGhlIGZpcnN0IHN0YXRlbWVu
+          dCBvZiBhIGJsb2NrLiAgVGhlIGhvb2sgaXMgdGhlcmVmb3JlIG5vdCBwdXQgYXQKICAgICMgdGhl
+          IHRvcCBvZiB0aGUgZnVuY3Rpb24gYm9keSBidXQgcmlnaHQgYmVoaW5kIHRoZSAiaW50IHJldCA9
+          IC1FU1JDSDsiCiAgICAjIGRlY2xhcmF0aW9uLCB3aGljaCBpcyB0aGUgc2FtZSBwbGFjZSB0aGUg
+          dXBzdHJlYW0gcGF0Y2ggdXNlcy4KICAgIHJldF9hbmNob3IgPSByZS5jb21waWxlKHIiKFxuXHRp
+          bnQgcmV0ID0gLUVTUkNIOykiKQogICAgaGl0cyA9IFtoIGZvciBoIGluIHJldF9hbmNob3IuZmlu
+          ZGl0ZXIodGV4dCkgaWYgaC5zdGFydCgpID4gbS5zdGFydCgpXQogICAgaWYgbGVuKGhpdHMpICE9
+          IDE6CiAgICAgICAgZGllKCJrZXJuZWwvc2lnbmFsLmM6IGV4cGVjdGVkIGV4YWN0bHkgMSAnaW50
+          IHJldCA9IC1FU1JDSDsnIGluc2lkZSAiCiAgICAgICAgICAgICJkb19zZW5kX3NpZ19pbmZvKCks
+          IGZvdW5kICVkIiAlIGxlbihoaXRzKSkKICAgIGluc2VydF9hdCA9IGhpdHNbMF0uZW5kKCkKICAg
+          IGhvb2sgPSAoCiAgICAgICAgIlxuI2lmZGVmIENPTkZJR19SRUtFUk5FTFxuIgogICAgICAgICJc
+          dGlmIChzaWcgPT0gU0lHS0lMTCB8fCBzaWcgPT0gU0lHVEVSTSB8fCBzaWcgPT0gU0lHQUJSVCB8
+          fFxuIgogICAgICAgICJcdCAgICBzaWcgPT0gU0lHUVVJVClcbiIKICAgICAgICAiXHRcdHJla2Vy
+          bmVsX3JlcG9ydChTSUdOQUwsIHNpZywgdGFza190Z2lkX25yKGN1cnJlbnQpLCBjdXJyZW50LFxu
+          IgogICAgICAgICJcdFx0XHRcdCAgdGFza190Z2lkX25yKHApLCBwLCBmYWxzZSwgTlVMTCk7XG4i
+          CiAgICAgICAgIiNlbmRpZiAvKiBDT05GSUdfUkVLRVJORUwgKi9cbiIpCiAgICB0ZXh0ID0gdGV4
+          dFs6aW5zZXJ0X2F0XSArIGhvb2sgKyB0ZXh0W2luc2VydF9hdDpdCiAgICAjIFRoZSByZXBvcnQg
+          aGVscGVyIGxpdmVzIGluIGRyaXZlcnMvcmVrZXJuZWwuCiAgICBpbmMgPSAnI2luY2x1ZGUgIi4u
+          L2RyaXZlcnMvcmVrZXJuZWwvcmVrZXJuZWwuaCJcbicKICAgIGlmIG5vdCBoYXMoc2lnbmFsX2Ms
+          ICJyZWtlcm5lbC9yZWtlcm5lbC5oIik6CiAgICAgICAgIyBQdXQgaXQgcmlnaHQgYWZ0ZXIgdGhl
+          IGxhc3QgI2luY2x1ZGUgb2YgdGhlIGZpbGUgaGVhZGVyIGJsb2NrLgogICAgICAgIGlkeCA9IDAK
+          ICAgICAgICBmb3IgaW0gaW4gcmUuZmluZGl0ZXIociJeI2luY2x1ZGUgLiokIiwgdGV4dCwgcmUu
+          TSk6CiAgICAgICAgICAgIGlkeCA9IGltLmVuZCgpICsgMQogICAgICAgIHRleHQgPSB0ZXh0Wzpp
+          ZHhdICsgaW5jICsgdGV4dFtpZHg6XQogICAgd3JpdGUoc2lnbmFsX2MsIHRleHQpCiAgICBwcmlu
+          dCgiPT0gaG9va2VkIHNpZ25hbCBwYXRoIChrZXJuZWwvc2lnbmFsLmMpID09IikKCiAgICAjIC0t
+          LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t
+          LSBiaW5kZXIgaG9vawogICAgIwogICAgIyBUd28gbGF5b3V0cyBleGlzdCBpbiB0aGUgd2lsZDoK
+          ICAgICMKICAgICMgIDQuNC1lcmE6ICBkcml2ZXJzL2FuZHJvaWQvYmluZGVyLmMgY29udGFpbnMg
+          YmluZGVyX3RyYW5zYWN0aW9uKCksCiAgICAjICAgICAgICAgICAgIHdpdGggYSBsb2NhbCBgc3Ry
+          dWN0IGJpbmRlcl90cmFuc2FjdGlvbiAqdGAgYW5kIGEKICAgICMgICAgICAgICAgICAgYHRhcmdl
+          dF9wcm9jYCAvIGB0YXJnZXRfdGhyZWFkYC4KICAgICMgICAgICAgICAgICAgVGhlcmUgaXMgbm8g
+          YmluZGVyX2FsbG9jLmMuCiAgICAjCiAgICAjICA1LngtZXJhOiAgYmluZGVyX3Byb2NfdHJhbnNh
+          Y3Rpb24oKSBsaXZlcyBpbiBiaW5kZXIuYyBhbmQgdGhlCiAgICAjICAgICAgICAgICAgIGFsbG9j
+          YXRpb24gbGl2ZXMgaW4gYSBzZXBhcmF0ZSBiaW5kZXJfYWxsb2MuYy4KICAgICMKICAgICMgVGhl
+          IHVwc3RyZWFtIHBhdGNoZXMuc2ggb25seSB1bmRlcnN0YW5kcyB0aGUgc2Vjb25kIG9uZS4gIFdl
+          IGltcGxlbWVudAogICAgIyBib3RoLCBjaG9vc2luZyBieSBwcm9iaW5nIHRoZSB0cmVlLgogICAg
+          IwogICAgYmluZGVyX3RleHQgPSByZWFkKGJpbmRlcl9jKQoKICAgIG1vZGVybiA9ICgiYmluZGVy
+          X3Byb2NfdHJhbnNhY3Rpb24iIGluIGJpbmRlcl90ZXh0IGFuZAogICAgICAgICAgICAgIG9zLnBh
+          dGguaXNmaWxlKG9zLnBhdGguam9pbih0cmVlLCAiZHJpdmVycy9hbmRyb2lkL2JpbmRlcl9hbGxv
+          Yy5jIikpKQoKICAgIGlmIG1vZGVybjoKICAgICAgICBwcmludCgiPT0gYmluZGVyIGxheW91dDog
+          bW9kZXJuIChiaW5kZXJfcHJvY190cmFuc2FjdGlvbikgPT0iKQogICAgICAgIGRpZSgibW9kZXJu
+          IGJpbmRlciBsYXlvdXQgZGV0ZWN0ZWQgYnV0IHRoZSB1cHN0cmVhbS1zdHlsZSBwYXRjaCB3YXMg
+          IgogICAgICAgICAgICAibm90IHZlcmlmaWVkIGFnYWluc3QgdGhpcyB0cmVlOyByZWZ1c2luZyB0
+          byBndWVzcyIpCiAgICBlbHNlOgogICAgICAgIHByaW50KCI9PSBiaW5kZXIgbGF5b3V0OiA0LjQt
+          ZXJhIChiaW5kZXJfdHJhbnNhY3Rpb24pID09IikKCiAgICAjIEFuY2hvciBvbiB0aGUgbG9jYWwg
+          dmFyaWFibGVzIG9mIGJpbmRlcl90cmFuc2FjdGlvbigpLgogICAgaWYgbm90IHJlLnNlYXJjaChy
+          InN0YXRpYyB2b2lkIGJpbmRlcl90cmFuc2FjdGlvblwoc3RydWN0IGJpbmRlcl9wcm9jIFwqcHJv
+          YywiLCBiaW5kZXJfdGV4dCk6CiAgICAgICAgZGllKCJkcml2ZXJzL2FuZHJvaWQvYmluZGVyLmM6
+          IGNhbm5vdCBmaW5kIGJpbmRlcl90cmFuc2FjdGlvbigpOyAiCiAgICAgICAgICAgICJ1bnN1cHBv
+          cnRlZCBiaW5kZXIgbGF5b3V0IikKCiAgICAjICd0JyBpcyB0aGUgdHJhbnNhY3Rpb24sICd0YXJn
+          ZXRfcHJvYycgdGhlIGRlc3RpbmF0aW9uIHByb2Nlc3MuCiAgICAjIFJlcG9ydCB3aGVuIHRoZSBk
+          ZXN0aW5hdGlvbiBpcyBmcm96ZW46IHRoYXQgaXMgdGhlIGNhc2UgUmU6S2VybmVsIGlzCiAgICAj
+          IGludGVyZXN0ZWQgaW4gKGFuIGFwcCB3YXMgZnJvemVuIGFuZCB0aGVuIGtpbGxlZCB3aGlsZSBh
+          IHRyYW5zYWN0aW9uCiAgICAjIHdhcyBvdXRzdGFuZGluZykuCiAgICAjCiAgICAjIFRoZSByZXBv
+          cnQgbXVzdCBiZSBwbGFjZWQgYWZ0ZXIgYHRgIGlzIGZ1bGx5IGluaXRpYWxpc2VkIGFuZCBhZnRl
+          cgogICAgIyB0YXJnZXRfcHJvYyBpcyBrbm93biwgYnV0IGJlZm9yZSB0aGUgdHJhbnNhY3Rpb24g
+          aXMgaGFuZGVkIHRvIHRoZQogICAgIyB0YXJnZXQgdGhyZWFkLgogICAgIyBUaGUgaG9vayBtdXN0
+          IHJ1biAqYWZ0ZXIqIHRoZSB0cmFuc2FjdGlvbiBvYmplY3QgaGFzIGJlZW4gZmlsbGVkIGluOgog
+          ICAgIyB0LT5mcm9tLCB0LT50b19wcm9jLCB0LT5jb2RlIGFuZCB0LT5mbGFncyBhcmUgYWxsIGFz
+          c2lnbmVkIGp1c3QgYmVmb3JlCiAgICAjIHRoZSB0cmFjZV9iaW5kZXJfdHJhbnNhY3Rpb24oKSBj
+          YWxsLiAgUGxhY2luZyB0aGUgaG9vayBlYXJsaWVyIHdvdWxkCiAgICAjIGRlcmVmZXJlbmNlIGFu
+          IHVuYWxsb2NhdGVkICd0Jy4KICAgIGZuX3N0YXJ0ID0gcmUuc2VhcmNoKAogICAgICAgIHIic3Rh
+          dGljIHZvaWQgYmluZGVyX3RyYW5zYWN0aW9uXChzdHJ1Y3QgYmluZGVyX3Byb2MgXCpwcm9jLCIs
+          IGJpbmRlcl90ZXh0KQogICAgaWYgbm90IGZuX3N0YXJ0OgogICAgICAgIGRpZSgiZHJpdmVycy9h
+          bmRyb2lkL2JpbmRlci5jOiBjYW5ub3QgZmluZCBiaW5kZXJfdHJhbnNhY3Rpb24oKSIpCiAgICBh
+          bmNob3IgPSByZS5jb21waWxlKHIiXG5cdHRyYWNlX2JpbmRlcl90cmFuc2FjdGlvblwocmVwbHks
+          IHQsIHRhcmdldF9ub2RlXCk7IikKICAgIGhpdHMgPSBbbSBmb3IgbSBpbiBhbmNob3IuZmluZGl0
+          ZXIoYmluZGVyX3RleHQpCiAgICAgICAgICAgIGlmIG0uc3RhcnQoKSA+IGZuX3N0YXJ0LnN0YXJ0
+          KCldCiAgICBpZiBsZW4oaGl0cykgIT0gMToKICAgICAgICBkaWUoImRyaXZlcnMvYW5kcm9pZC9i
+          aW5kZXIuYzogZXhwZWN0ZWQgZXhhY3RseSAxICIKICAgICAgICAgICAgIid0cmFjZV9iaW5kZXJf
+          dHJhbnNhY3Rpb24ocmVwbHksIHQsIHRhcmdldF9ub2RlKTsnIGluc2lkZSAiCiAgICAgICAgICAg
+          ICJiaW5kZXJfdHJhbnNhY3Rpb24oKSwgZm91bmQgJWQiICUgbGVuKGhpdHMpKQogICAgbSA9IGhp
+          dHNbMF0KICAgIHRleHQgPSBiaW5kZXJfdGV4dAogICAgaW5zZXJ0X2F0ID0gbS5zdGFydCgpCgog
+          ICAgaG9vayA9ICgKICAgICAgICAiXG4jaWZkZWYgQ09ORklHX1JFS0VSTkVMXG4iCiAgICAgICAg
+          Ilx0e1xuIgogICAgICAgICJcdFx0LypcbiIKICAgICAgICAiXHRcdCAqIEluIHRoZSByZXBseSBj
+          YXNlIHRhcmdldF9wcm9jIGlzIHRoZSBwcm9jZXNzIHRoYXRcbiIKICAgICAgICAiXHRcdCAqIG9y
+          aWdpbmFsbHkgc2VudCB0aGUgdHJhbnNhY3Rpb24sIGkuZS4gdGhlIHJlY2VpdmVyIG9mXG4iCiAg
+          ICAgICAgIlx0XHQgKiB0aGlzIHJlcGx5LCBhbmQgdC0+ZnJvbSBpcyBOVUxMICh0aGUga2VybmVs
+          IGNsZWFyc1xuIgogICAgICAgICJcdFx0ICogaXQgZm9yIHJlcGxpZXMpLCBzbyB0aGUgc2VuZGVy
+          IGlzIGBwcm9jYC5cbiIKICAgICAgICAiXHRcdCAqIEluIHRoZSB0cmFuc2FjdGlvbiBjYXNlIHRh
+          cmdldF9wcm9jIGlzIHRoZSByZWNlaXZlclxuIgogICAgICAgICJcdFx0ICogYW5kIHQtPmZyb20g
+          aXMgdGhlIHNlbmRlciB0aHJlYWQuXG4iCiAgICAgICAgIlx0XHQgKi9cbiIKICAgICAgICAiXHRc
+          dHN0cnVjdCBiaW5kZXJfcHJvYyAqdG9fcHJvYyA9IHRhcmdldF9wcm9jO1xuIgogICAgICAgICJc
+          dFx0c3RydWN0IGJpbmRlcl90aHJlYWQgKmZyb21fdGhyZWFkID0gdC0+ZnJvbTtcbiIKICAgICAg
+          ICAiXG4iCiAgICAgICAgIlx0XHRpZiAodG9fcHJvYyAmJiB0b19wcm9jLT50c2spIHtcbiIKICAg
+          ICAgICAiXHRcdFx0aWYgKHJlcGx5KSB7XG4iCiAgICAgICAgIlx0XHRcdFx0c3RydWN0IGJpbmRl
+          cl9wcm9jICpzcmNfcHJvYyA9IGZyb21fdGhyZWFkID9cbiIKICAgICAgICAiXHRcdFx0XHRcdGZy
+          b21fdGhyZWFkLT5wcm9jIDogcHJvYztcbiIKICAgICAgICAiXG4iCiAgICAgICAgIlx0XHRcdFx0
+          aWYgKHNyY19wcm9jICYmIHNyY19wcm9jLT50c2spXG4iCiAgICAgICAgIlx0XHRcdFx0XHRyZWtl
+          cm5lbF9yZXBvcnQoQklOREVSLCBSRVBMWSxcbiIKICAgICAgICAiXHRcdFx0XHRcdFx0XHQgIHNy
+          Y19wcm9jLT5waWQsIHNyY19wcm9jLT50c2ssXG4iCiAgICAgICAgIlx0XHRcdFx0XHRcdFx0ICB0
+          b19wcm9jLT5waWQsIHRvX3Byb2MtPnRzayxcbiIKICAgICAgICAiXHRcdFx0XHRcdFx0XHQgIGZh
+          bHNlLCB0cik7XG4iCiAgICAgICAgIlx0XHRcdH0gZWxzZSBpZiAoZnJvbV90aHJlYWQgJiYgZnJv
+          bV90aHJlYWQtPnByb2MpIHtcbiIKICAgICAgICAiXHRcdFx0XHRyZWtlcm5lbF9yZXBvcnQoQklO
+          REVSLCBUUkFOU0FDVElPTixcbiIKICAgICAgICAiXHRcdFx0XHRcdFx0ICBmcm9tX3RocmVhZC0+
+          cHJvYy0+cGlkLFxuIgogICAgICAgICJcdFx0XHRcdFx0XHQgIGZyb21fdGhyZWFkLT5wcm9jLT50
+          c2ssXG4iCiAgICAgICAgIlx0XHRcdFx0XHRcdCAgdG9fcHJvYy0+cGlkLCB0b19wcm9jLT50c2ss
+          XG4iCiAgICAgICAgIlx0XHRcdFx0XHRcdCAgISEodHItPmZsYWdzICYgVEZfT05FX1dBWSksIHRy
+          KTtcbiIKICAgICAgICAiXHRcdFx0fSBlbHNlIHtcbiIKICAgICAgICAiXHRcdFx0XHQvKiBvbmV3
+          YXkgdHJhbnNhY3Rpb24gd2l0aG91dCBhIHNvdXJjZSB0aHJlYWQgKi9cbiIKICAgICAgICAiXHRc
+          dFx0XHRyZWtlcm5lbF9yZXBvcnQoQklOREVSLCBUUkFOU0FDVElPTixcbiIKICAgICAgICAiXHRc
+          dFx0XHRcdFx0ICB0YXNrX3RnaWRfbnIoY3VycmVudCksIGN1cnJlbnQsXG4iCiAgICAgICAgIlx0
+          XHRcdFx0XHRcdCAgdG9fcHJvYy0+cGlkLCB0b19wcm9jLT50c2ssIHRydWUsIHRyKTtcbiIKICAg
+          ICAgICAiXHRcdFx0fVxuIgogICAgICAgICJcdFx0fVxuIgogICAgICAgICJcdH1cbiIKICAgICAg
+          ICAiI2VuZGlmIC8qIENPTkZJR19SRUtFUk5FTCAqL1xuIikKCiAgICB0ZXh0ID0gdGV4dFs6aW5z
+          ZXJ0X2F0XSArIGhvb2sgKyB0ZXh0W2luc2VydF9hdDpdCgogICAgIyBUaGUgcmVwb3J0IGhlbHBl
+          ciBsaXZlcyBpbiBkcml2ZXJzL3Jla2VybmVsLgogICAgaW5jID0gJyNpbmNsdWRlICIuLi9yZWtl
+          cm5lbC9yZWtlcm5lbC5oIlxuJwogICAgaWYgbm90IGhhcyhiaW5kZXJfYywgInJla2VybmVsL3Jl
+          a2VybmVsLmgiKToKICAgICAgICBpZHggPSAwCiAgICAgICAgZm9yIGltIGluIHJlLmZpbmRpdGVy
+          KHIiXiNpbmNsdWRlIC4qJCIsIHRleHQsIHJlLk0pOgogICAgICAgICAgICBpZHggPSBpbS5lbmQo
+          KSArIDEKICAgICAgICB0ZXh0ID0gdGV4dFs6aWR4XSArIGluYyArIHRleHRbaWR4Ol0KICAgIHdy
+          aXRlKGJpbmRlcl9jLCB0ZXh0KQogICAgcHJpbnQoIj09IGhvb2tlZCBiaW5kZXIgcGF0aCAoZHJp
+          dmVycy9hbmRyb2lkL2JpbmRlci5jKSA9PSIpCgogICAgIyAtLS0tLS0tLS0tLS0tLS0tLS0tLS0t
+          LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0gY29uZmlnIGhpbnRzCiAgICAjIFRo
+          ZSBuZXR3b3JrIGZlYXR1cmUgbmVlZHMgbmV0ZmlsdGVyOyBtYWtlIHN1cmUgaXQgaXMgZW5hYmxl
+          ZCBhbmQgdGhhdAogICAgIyB0aGUgbW9kdWxlIGlzIG5vdCBzaWxlbnRseSBidWlsdCB3aXRob3V0
+          IGl0LgogICAgcHJpbnQoIj09IHN1bW1hcnkgPT0iKQogICAgcHJpbnQoIiAgZHJpdmVycy9yZWtl
+          cm5lbC8gaW5zdGFsbGVkIikKICAgIHByaW50KCIgIGRyaXZlcnMvS2NvbmZpZyArIGRyaXZlcnMv
+          TWFrZWZpbGUgd2lyZWQiKQogICAgcHJpbnQoIiAga2VybmVsL3NpZ25hbC5jIGhvb2tlZCIpCiAg
+          ICBwcmludCgiICBkcml2ZXJzL2FuZHJvaWQvYmluZGVyLmMgaG9va2VkIikKICAgIHByaW50KCIg
+          IENPTkZJR19SRUtFUk5FTF9ORVRXT1JLOiAlcyIgJQogICAgICAgICAgKCJkaXNhYmxlZCBieSBy
+          ZXF1ZXN0IiBpZiBhcmdzLm5vX25ldHdvcmsgZWxzZSAidG8gYmUgZW5hYmxlZCBieSB0aGUgd29y
+          a2Zsb3ciKSkKICAgIGlmIG5vdCBhcmdzLm5vX25ldHdvcms6CiAgICAgICAgbmYgPSBvcy5wYXRo
+          LmpvaW4odHJlZSwgImluY2x1ZGUvbGludXgvbmV0ZmlsdGVyLmgiKQogICAgICAgIGlmIG5vdCBv
+          cy5wYXRoLmlzZmlsZShuZikgb3IgIm5mX3JlZ2lzdGVyX25ldF9ob29rcyIgbm90IGluIHJlYWQo
+          bmYpOgogICAgICAgICAgICBkaWUoIkNPTkZJR19SRUtFUk5FTF9ORVRXT1JLIHJlcXVlc3RlZCBi
+          dXQgbmZfcmVnaXN0ZXJfbmV0X2hvb2tzKCkgIgogICAgICAgICAgICAgICAgImlzIHVuYXZhaWxh
+          YmxlIGluIHRoaXMgdHJlZSIpCgoKaWYgX19uYW1lX18gPT0gIl9fbWFpbl9fIjoKICAgIG1haW4o
+          KQo=
+          REKERNEL_EMBEDDED_B64
+            base64 -d "$GITHUB_WORKSPACE/tools/port_rekernel.py" > "$GITHUB_WORKSPACE/tools/port_rekernel.py.tmp"
+            mv "$GITHUB_WORKSPACE/tools/port_rekernel.py.tmp" "$GITHUB_WORKSPACE/tools/port_rekernel.py"
+          fi
+
+          python3 -c "import ast,sys; ast.parse(open('$GITHUB_WORKSPACE/tools/port_rekernel.py',encoding='utf-8').read())" \
+            || { echo "::error::port_rekernel.py 不是合法的 Python"; exit 1; }
+
+          PORT_ARGS=()
+          if [ "$REKERNEL_NETWORK" != "1" ]; then
+            PORT_ARGS+=(--no-network)
+          fi
+
+          python3 "$GITHUB_WORKSPACE/tools/port_rekernel.py" "$GITHUB_WORKSPACE" "${PORT_ARGS[@]}"
+
+          # ---- 独立复核：钩子与驱动文件必须真的落到位 ----
+          test -f drivers/rekernel/rekernel.c || { echo "::error::drivers/rekernel/rekernel.c 缺失"; exit 1; }
+          test -f drivers/rekernel/rekernel.h || { echo "::error::drivers/rekernel/rekernel.h 缺失"; exit 1; }
+          test -f drivers/rekernel/Kconfig   || { echo "::error::drivers/rekernel/Kconfig 缺失"; exit 1; }
+          test -f drivers/rekernel/Makefile || { echo "::error::drivers/rekernel/Makefile 缺失"; exit 1; }
+          grep -q "rekernel_report(SIGNAL" kernel/signal.c \
+            || { echo "::error::kernel/signal.c 里没有 Re:Kernel 信号钩子"; exit 1; }
+          grep -q "rekernel_report(BINDER" drivers/android/binder.c \
+            || { echo "::error::drivers/android/binder.c 里没有 Re:Kernel binder 钩子"; exit 1; }
+          grep -q "drivers/rekernel/Kconfig" drivers/Kconfig \
+            || { echo "::error::drivers/Kconfig 没有引入 Re:Kernel"; exit 1; }
+          grep -q "rekernel/" drivers/Makefile \
+            || { echo "::error::drivers/Makefile 没有引入 Re:Kernel"; exit 1; }
+          # 冻结检测必须走 4.4 有的 frozen()，而不是 5.x 才有的 JOBCTL_TRAP_FREEZE
+          if grep -q "JOBCTL_TRAP_FREEZE" drivers/rekernel/rekernel.h \
+             && ! grep -q "JOBCTL_TRAP_FREEZE" include/linux/sched.h; then
+            echo "::error::rekernel.h 用了目标树没有的 JOBCTL_TRAP_FREEZE"
+            exit 1
+          fi
+          grep -q "frozen(task)" drivers/rekernel/rekernel.h \
+            || { echo "::error::rekernel.h 缺少基于 frozen() 的冻结检测"; exit 1; }
+          if [ "$REKERNEL_NETWORK" = "1" ]; then
+            grep -q "CONFIG_REKERNEL_NETWORK" drivers/rekernel/rekernel.c \
+              || { echo "::error::rekernel.c 里没有网络上报代码"; exit 1; }
+            grep -q "nf_register_net_hooks" drivers/rekernel/rekernel.c \
+              || { echo "::error::rekernel.c 里没有注册 netfilter 钩子"; exit 1; }
+            grep -q "uapi/linux/netfilter.h" drivers/rekernel/rekernel.c \
+              || { echo "::error::rekernel.c 缺少 <uapi/linux/netfilter.h>（NF_ACCEPT / NF_INET_LOCAL_IN）"; exit 1; }
+          fi
+          echo "Re:Kernel port OK"
+          git --no-pager diff --stat -- drivers/rekernel drivers/Kconfig drivers/Makefile \
+            kernel/signal.c drivers/android/binder.c || true
 
       - name: Patch source (swappiness = 200)
         run: |
@@ -2699,11 +1835,7 @@ jobs:
           print("swappiness = 200 修改成功。")
           PY
 
-      - name: Configure kernel (APatch / KPM + ZRAM writeback + 128 loop devices + freezer / Re-Kernel)
-        env:
-          WITH_FREEZER: ${{ inputs.cgroup_freezer }}
-          WITH_REKERNEL: ${{ inputs.rekernel }}
-          WITH_REKERNEL_NETWORK: ${{ inputs.rekernel_network }}
+      - name: Configure kernel (APatch / KPM + ZRAM writeback + 128 loop devices)
         run: |
           make O=out ARCH=$ARCH \
                CROSS_COMPILE=aarch64-linux-gnu- \
@@ -2719,24 +1851,23 @@ jobs:
           # zstd：库和 zram 使用的压缩算法都必须内建
           ./scripts/config --file out/.config \
             -e ZSTD_COMPRESS -e ZSTD_DECOMPRESS -e CRYPTO_ZSTD
+
+          # Re:Kernel
+          if [ "${{ inputs.rekernel }}" = "true" ]; then
+            ./scripts/config --file out/.config \
+              -e REKERNEL --set-val REKERNEL_NETWORK $([ "${{ inputs.rekernel_network }}" = "true" ] && echo y || echo n)
+            # 网络上报依赖 netfilter 与 IPv4/IPv6
+            if [ "${{ inputs.rekernel_network }}" = "true" ]; then
+              ./scripts/config --file out/.config \
+                -e NETFILTER -e NF_CONNTRACK -e IP_NF_IPTABLES -e IP_NF_FILTER \
+                -e IP_NF_NAT -e IP_NF_TARGET_MASQUERADE -e IP6_NF_IPTABLES -e IP6_NF_FILTER \
+                -e IPV6
+            fi
+          fi
+
           # loop 设备数量：开机时预先创建 128 个 /dev/loopN
           ./scripts/config --file out/.config \
             --set-val BLK_DEV_LOOP_MIN_COUNT 128
-          # cgroup v2 冻结器：依赖 cgroup 和 freezer
-          if [ "$WITH_FREEZER" = "true" ]; then
-            ./scripts/config --file out/.config -e CGROUPS -e FREEZER
-          fi
-          # Re:Kernel（内建，不再是 KPM）
-          if [ "$WITH_REKERNEL" = "true" ]; then
-            ./scripts/config --file out/.config -e REKERNEL
-            if [ "$WITH_REKERNEL_NETWORK" = "true" ]; then
-              ./scripts/config --file out/.config -e REKERNEL_NETWORK
-            else
-              ./scripts/config --file out/.config -d REKERNEL_NETWORK
-            fi
-          else
-            ./scripts/config --file out/.config -d REKERNEL -d REKERNEL_NETWORK
-          fi
           make O=out ARCH=$ARCH olddefconfig
           echo "---- 关键配置校验 ----"
           for c in KALLSYMS_ALL KPROBES ZRAM ZRAM_WRITEBACK BLK_DEV_LOOP \
@@ -2748,26 +1879,37 @@ jobs:
               exit 1
             fi
           done
-          if [ "$WITH_FREEZER" = "true" ]; then
-            for c in CGROUPS FREEZER; do
-              grep -q "^CONFIG_${c}=y" out/.config || { echo "::error::CONFIG_${c} 未生效，cgroup v2 冻结器无法工作"; exit 1; }
-            done
-            echo "OK   CONFIG_CGROUPS=y CONFIG_FREEZER=y"
-          fi
-          if [ "$WITH_REKERNEL" = "true" ]; then
-            grep -q "^CONFIG_REKERNEL=y" out/.config || { echo "::error::CONFIG_REKERNEL 未生效"; exit 1; }
-            echo "OK   CONFIG_REKERNEL=y"
-            if [ "$WITH_REKERNEL_NETWORK" = "true" ]; then
-              grep -q "^CONFIG_REKERNEL_NETWORK=y" out/.config || { echo "::error::CONFIG_REKERNEL_NETWORK 未生效"; exit 1; }
-              echo "OK   CONFIG_REKERNEL_NETWORK=y"
-            fi
-          fi
           if grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=128$" out/.config; then
             echo "OK   CONFIG_BLK_DEV_LOOP_MIN_COUNT=128"
           else
             echo "::error::CONFIG_BLK_DEV_LOOP_MIN_COUNT=128 未生效，当前值:"
             grep -E "^CONFIG_BLK_DEV_LOOP" out/.config || true
             exit 1
+          fi
+          # Re:Kernel 配置校验
+          if [ "${{ inputs.rekernel }}" = "true" ]; then
+            if grep -q "^CONFIG_REKERNEL=y" out/.config; then
+              echo "OK   CONFIG_REKERNEL=y"
+            else
+              echo "::error::CONFIG_REKERNEL 未生效"
+              exit 1
+            fi
+            if [ "${{ inputs.rekernel_network }}" = "true" ]; then
+              if grep -q "^CONFIG_REKERNEL_NETWORK=y" out/.config; then
+                echo "OK   CONFIG_REKERNEL_NETWORK=y"
+              else
+                echo "::error::CONFIG_REKERNEL_NETWORK 未生效"
+                exit 1
+              fi
+              for c in NETFILTER NF_CONNTRACK; do
+                if grep -q "^CONFIG_${c}=y" out/.config; then
+                  echo "OK   CONFIG_${c}=y"
+                else
+                  echo "::error::CONFIG_${c} 未生效（Re:Kernel 网络上报需要它）"
+                  exit 1
+                fi
+              done
+            fi
           fi
 
       - name: Build kernel (GCC 11)
@@ -2802,34 +1944,27 @@ jobs:
             || { echo "::error::System.map 中没有 ZSTD_compressCCtx"; exit 1; }
           echo "upstream zstd built into the kernel"
 
-      - name: Verify cgroup v2 freezer and Re-Kernel were built in
-        env:
-          WITH_FREEZER: ${{ inputs.cgroup_freezer }}
-          WITH_REKERNEL: ${{ inputs.rekernel }}
-          WITH_REKERNEL_NETWORK: ${{ inputs.rekernel_network }}
+      - name: Verify Re:Kernel was built in
+        if: ${{ inputs.rekernel }}
         run: |
-          if [ "$WITH_FREEZER" = "true" ]; then
-            for s in cgroup_v2_freezing cgroup_v2_freeze_write cgroup_v2_notify_frozen; do
-              grep -qw "$s" out/System.map || { echo "::error::System.map 中没有 $s，cgroup v2 冻结器没有被编入"; exit 1; }
-            done
-            echo "OK   cgroup v2 freezer is built in"
+          test -f out/drivers/rekernel/rekernel.o \
+            || { echo "::error::缺少 out/drivers/rekernel/rekernel.o"; exit 1; }
+          echo "OK   out/drivers/rekernel/rekernel.o"
+          grep -qw "rekernel_report" out/System.map \
+            || { echo "::error::System.map 中没有 rekernel_report"; exit 1; }
+          echo "OK   rekernel_report in System.map"
+          if [ "${{ inputs.rekernel_network }}" = "true" ]; then
+            grep -qw "register_netfilter" out/System.map \
+              || { echo "::error::System.map 中没有 register_netfilter（网络上报未编入）"; exit 1; }
+            echo "OK   register_netfilter in System.map"
           fi
-          if [ "$WITH_REKERNEL" = "true" ]; then
-            for s in rekernel_init rekernel_binder_report rekernel_signal_report; do
-              grep -qw "$s" out/System.map || { echo "::error::System.map 中没有 $s，Re-Kernel 没有被编入"; exit 1; }
-            done
-            if [ "$WITH_REKERNEL_NETWORK" = "true" ]; then
-              grep -qw "rekernel_tcp_report" out/System.map || { echo "::error::System.map 中没有 rekernel_tcp_report"; exit 1; }
-            fi
-            echo "OK   Re-Kernel is built in"
-          fi
+          echo "Re:Kernel built into the kernel"
 
       - name: Pack Recovery Flashable Zip (AnyKernel3)
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
           cp out/arch/arm64/boot/Image.gz anykernel/
           cp out/arch/arm64/boot/dtbs/*.dtb anykernel/ 2>/dev/null || true
-
           cd anykernel
           sed -i "s/^kernel.string=.*/kernel.string=blu_spark-zram-writeback${KERNEL_TAG}-APatchReady/" anykernel.sh
           sed -i 's/^device.name1=.*/device.name1=cheeseburger/' anykernel.sh
@@ -2837,11 +1972,9 @@ jobs:
           sed -i 's/^device.name3=.*/device.name3=/' anykernel.sh
           sed -i 's/^device.name4=.*/device.name4=/' anykernel.sh
           sed -i 's/^device.name5=.*/device.name5=/' anykernel.sh
-
-          sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' anykernel.sh
+          sed -i '^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' anykernel.sh
           sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=0/' anykernel.sh
           sed -i 's/^do.devicecheck=.*/do.devicecheck=0/' anykernel.sh
-
           zip -r "../op5-zram-writeback-kernel-$(date +%Y%m%d-%H%M).zip" . -x '*.git*'
 
       - name: Upload Flashable Zip Artifact
